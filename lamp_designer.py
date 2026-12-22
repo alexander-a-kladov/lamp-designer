@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Lamp designer.  pip install numpy pillow PySide6 pyvista pyvistaqt"""
-import json, sys
+import json, shutil, sys
+from pathlib import Path
 import numpy as np
 from PIL import Image
 import pyvista as pv
@@ -26,27 +27,40 @@ def normals(c):
     t /= np.linalg.norm(t, axis=1)[:, None] + 1e-12
     return np.c_[t[:, 1], -t[:, 0]]
 
-def round_closed(p, k=30):
-    """Closed centripetal Catmull-Rom spline through all points (no cusps)."""
-    out, m = [], len(p)
-    u = np.linspace(0, 1, k, endpoint=False)[:, None]
-    for i in range(m):
-        a, b, c, d = (p[(i+j-1) % m] for j in range(4))
-        t1, t2, t3 = (max(np.linalg.norm(y-x)**0.5, 1e-6) for x, y in ((a, b), (b, c), (c, d)))
-        m1 = c - b + t2*((b-a)/t1 - (c-a)/(t1+t2))
-        m2 = c - b + t2*((d-c)/t3 - (d-b)/(t2+t3))
-        out.append((2*u**3-3*u**2+1)*b + (u**3-2*u**2+u)*m1
-                   + (3*u**2-2*u**3)*c + (u**3-u**2)*m2)
-    return np.vstack(out)
-
-def section(pts, n, smooth=False):
-    """Closed polygon (counter-clockwise, first point kept): samples and position 0..1."""
+def section(pts, n):
+    """pts: [r, z, curved] per corner; 'curved' is for the edge to the next corner.
+    Returns counter-clockwise samples and their position 0..1 along the perimeter."""
     p = np.array(pts, float)
-    x, z = p.T
+    xy, curved, m = p[:, :2], p[:, 2] > 0.5, len(p)
+    x, z = xy.T
     if np.sum(x*np.roll(z, -1) - np.roll(x, -1)*z) < 0:
-        p = np.vstack([p[:1], p[:0:-1]])
-    if smooth:
-        p = round_closed(p)
+        xy, curved = np.vstack([xy[:1], xy[:0:-1]]), curved[::-1]
+    norm = lambda v: max(np.linalg.norm(v), 1e-6)
+    u = np.linspace(0, 1, 30, endpoint=False)[:, None]
+    dense = []
+    for i in range(m):
+        a, b, c, d = (xy[(i+j-1) % m] for j in range(4))
+        if not curved[i]:
+            dense.append(b[None])
+            continue
+        e = c - b
+        t1, t2, t3 = norm(b-a)**0.5, norm(e)**0.5, norm(d-c)**0.5
+        m1 = m2 = None
+        if curved[i-1]:
+            m1 = e + t2*((b-a)/t1 - (c-a)/(t1+t2))
+        elif np.dot(b-a, e) > 0.7*norm(b-a)*norm(e):  # blend into straight edge
+            m1 = (b-a)/norm(b-a)*norm(e)
+        if curved[(i+1) % m]:
+            m2 = e + t2*((d-c)/t3 - (d-b)/(t2+t3))
+        elif np.dot(d-c, e) > 0.7*norm(d-c)*norm(e):
+            m2 = (d-c)/norm(d-c)*norm(e)
+        if m1 is None:
+            m1 = e if m2 is None else 1.5*e - 0.5*m2
+        if m2 is None:
+            m2 = 1.5*e - 0.5*m1
+        dense.append((2*u**3-3*u**2+1)*b + (u**3-2*u**2+u)*m1
+                     + (3*u**2-2*u**3)*c + (u**3-u**2)*m2)
+    p = np.vstack(dense)
     d = np.roll(p, -1, 0) - p
     length = np.linalg.norm(d, axis=1)
     counts = np.maximum(2, np.ceil(n*length/length.sum())).astype(int)
@@ -65,6 +79,25 @@ def load_image(path):
     bg = Image.new("RGBA", im.size, "black")
     return np.asarray(Image.alpha_composite(bg, im).convert("L"), float) / 255
 
+def soften(L):
+    """Upscale and blur the relief image (cached), to remove stair steps."""
+    key = (id(L["_img"]), L["smooth"])
+    if L.get("_key") != key:
+        im = Image.fromarray(np.float32(L["_img"]), mode="F")
+        k = 768 / max(im.size)
+        if k > 1:
+            im = im.resize((round(im.width*k), round(im.height*k)), Image.BICUBIC)
+        a = np.asarray(im, float)
+        r = L["smooth"]*max(a.shape)/600  # Gaussian sigma in pixels
+        if r > 0:
+            x = np.arange(-int(3*r)-1, int(3*r)+2)
+            g = np.exp(-x**2/(2*r*r)); g /= g.sum()
+            for axis in (0, 1):
+                a = np.apply_along_axis(
+                    lambda v: np.convolve(np.pad(v, len(x)//2, mode="edge"), g, "valid"), axis, a)
+        L["_key"], L["_soft"] = key, np.clip(a, 0, 1)
+    return L["_soft"]
+
 def heights(layers, target, s, theta):
     """Relief height for every (position along profile s, angle theta)."""
     total = np.zeros((len(s), len(theta)))
@@ -72,7 +105,7 @@ def heights(layers, target, s, theta):
     for L in layers:
         if L["target"] != target or L["end"] <= L["start"]:
             continue
-        img = L["_img"]
+        img = soften(L)
         v = (S - L["start"]/100) / ((L["end"] - L["start"])/100)
         u = T/(2*np.pi)*L["count"] + L["shift"]/100 + L["twist"]/100*v
         u = (u % 1 - 0.5) / (L["fill"]/100) + 0.5
@@ -106,16 +139,16 @@ def closed_mesh(verts):
         tri = tri[:, ::-1]
     return pv.PolyData(pts, np.c_[np.full(len(tri), 3), tri].ravel())
 
-def revolve(pts, layers, nu, nv, smooth=False):
-    c, s = section(pts, 2*nv, smooth)
+def revolve(pts, layers, target, nu, nv):
+    c, s = section(pts, 2*nv)
     th = np.linspace(0, 2*np.pi, nu, endpoint=False)
     t = np.roll(c, -1, 0) - np.roll(c, 1, 0)
     t /= np.linalg.norm(t, axis=1)[:, None] + 1e-12
     n = np.c_[t[:, 1], -t[:, 0]]  # outward
-    h = heights(layers, "body", s, th)
+    h = heights(layers, target, s, th)
     v = c[:, None, :] + n[:, None, :]*h[:, :, None]
     r, z = np.maximum(v[..., 0], 0.2), v[..., 1]
-    return closed_mesh(np.stack([r*np.cos(th), r*np.sin(th), z], -1))
+    return np.stack([r*np.cos(th), r*np.sin(th), z], -1)
 
 
 def tube(pts, diameter, wall, layers, nu, nv):
@@ -131,6 +164,57 @@ def tube(pts, diameter, wall, layers, nu, nv):
     return closed_mesh(np.vstack([outer, inner[::-1]]))
 
 
+def textured(verts, repeat):
+    """Preview mesh with a duplicated seam, so a texture can wrap around."""
+    V = np.pad(verts, ((0, 1), (0, 1), (0, 0)), mode="wrap")
+    ni, nj = V.shape[:2]
+    idx = np.arange(ni*nj).reshape(ni, nj)
+    a, b, c, d = idx[:-1, :-1], idx[:-1, 1:], idx[1:, 1:], idx[1:, :-1]
+    tri = np.vstack([np.stack([a, b, c], -1).reshape(-1, 3),
+                     np.stack([a, c, d], -1).reshape(-1, 3)])
+    mesh = pv.PolyData(V.reshape(-1, 3), np.c_[np.full(len(tri), 3), tri].ravel())
+    z = V[..., 2]
+    u = np.tile(np.linspace(0, repeat, nj), (ni, 1))
+    mesh.active_texture_coordinates = np.c_[u.ravel(), ((z-z.min())/(np.ptp(z)+1e-9)).ravel()]
+    return mesh
+
+def write_obj(path, parts):
+    """parts: (name, verts or mesh, color, texture path, repeat). Writes OBJ + MTL."""
+    base = Path(path)
+    nv = nt = 0
+    with open(base, "w") as obj, open(base.with_suffix(".mtl"), "w") as mtl:
+        obj.write(f"mtllib {base.with_suffix('.mtl').name}\n")
+        for k, (name, geo, color, tex, repeat) in enumerate(parts):
+            rgb = QtGui.QColor("white" if tex else color).getRgbF()[:3]
+            mtl.write(f"newmtl m{k}\nKd {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f}\n")
+            if tex:  # copy next to the OBJ so the pair can be moved together
+                copy = f"{base.stem}_tex{k}{Path(tex).suffix}"
+                shutil.copy(tex, base.parent / copy)
+                mtl.write(f"map_Kd {copy}\n")
+            obj.write(f"o {name.replace(' ', '_')}_{k}\nusemtl m{k}\n")
+            if isinstance(geo, pv.PolyData):
+                for p in geo.points:
+                    obj.write("v %.4f %.4f %.4f\n" % tuple(p))
+                for tri in geo.faces.reshape(-1, 4)[:, 1:] + nv + 1:
+                    obj.write("f %d %d %d\n" % tuple(tri))
+                nv += geo.n_points
+                continue
+            ni, nj = geo.shape[:2]
+            for p in geo.reshape(-1, 3):
+                obj.write("v %.4f %.4f %.4f\n" % tuple(p))
+            z0, dz = geo[..., 2].min(), np.ptp(geo[..., 2]) + 1e-9
+            for i in range(ni+1):
+                for j in range(nj+1):
+                    obj.write(f"vt {j/nj*repeat:.4f} {(geo[i % ni, j % nj, 2]-z0)/dz:.4f}\n")
+            for i in range(ni):
+                for j in range(nj):
+                    q = ((i, j), (i, j+1), (i+1, j+1), (i+1, j))
+                    obj.write("f " + " ".join(
+                        f"{nv+(a % ni)*nj+b % nj+1}/{nt+a*(nj+1)+b+1}" for a, b in q) + "\n")
+            nv += ni*nj
+            nt += (ni+1)*(nj+1)
+
+
 # ---------------- user interface ----------------
 class Editor(W.QWidget):
     """Left click: add/drag point. Right click: delete."""
@@ -139,8 +223,10 @@ class Editor(W.QWidget):
     def __init__(self, pts, allow_negative):
         super().__init__()
         self.pts, self.neg, self.drag = pts, allow_negative, None
-        self.closed, self.bands, self.smooth = not allow_negative, [], False
+        self.closed, self.bands, self.ghosts = not allow_negative, [], []
+        self.move_from, self.move_mode = None, False
         self.setMinimumSize(340, 300)
+        self.history, self.before = [], None
 
     def scale(self):
         return min(self.width()/320, self.height()/270)
@@ -168,11 +254,11 @@ class Editor(W.QWidget):
         g.drawLine(self.to_px((0, -10)), self.to_px((0, 300)))
         g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
         if self.closed:
-            c, s = section(self.pts, 600, self.smooth)
-            if self.smooth:  # faint control polygon
-                g.setPen(QtGui.QPen(QtGui.QColor("#707886"), 1, QtCore.Qt.DashLine))
-                g.drawPolygon([self.to_px(p) for p in self.pts])
-                g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
+            g.setPen(QtGui.QPen(QtGui.QColor("#606a78"), 1))
+            for other in self.ghosts:
+                g.drawPolygon([self.to_px(p) for p in section(other, 200)[0]])
+            g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
+            c, s = section(self.pts, 600)
             g.drawPolygon([self.to_px(p) for p in c])
             g.setPen(QtGui.QPen(QtGui.QColor("#50d0ff"), 4))
             for a, b in self.bands:
@@ -184,8 +270,19 @@ class Editor(W.QWidget):
         for p in self.pts:
             g.drawEllipse(self.to_px(p), 5, 5)
 
+    def undo(self):
+        if self.drag is None and self.history:
+            self.pts[:] = self.history.pop()  # in place: bodies share this list
+            self.update(); self.changed.emit()
+
     def mousePressEvent(self, e):
+        if self.before is None:
+            self.before = [list(p) for p in self.pts]
         q = e.position()
+        if self.closed and e.button() == QtCore.Qt.LeftButton and (
+                self.move_mode or e.modifiers() & QtCore.Qt.ControlModifier):
+            self.move_from = self.to_mm(q)
+            return
         dist = [QtCore.QLineF(q, self.to_px(p)).length() for p in self.pts]
         i = int(np.argmin(dist))
         if e.button() == QtCore.Qt.RightButton:
@@ -196,23 +293,42 @@ class Editor(W.QWidget):
         if dist[i] >= 10:
             m = np.array(self.to_mm(q))
             def detour(k):  # insert where it lengthens the path least
-                L = lambda a, b: np.linalg.norm(np.subtract(a, b))
+                L = lambda a, b: np.linalg.norm(np.subtract(a[:2], b[:2]))
                 if k == 0 and not self.closed: return L(m, self.pts[0])
                 if k == len(self.pts): return L(m, self.pts[-1])
                 a, b = self.pts[k-1], self.pts[k]
                 return L(a, m) + L(m, b) - L(a, b)
             i = min(range(len(self.pts)+1), key=detour)
-            self.pts.insert(i, m.tolist())
+            new = m.tolist()
+            if self.closed:
+                edge = self.pts[i-1]
+                if e.modifiers() & QtCore.Qt.ShiftModifier:  # toggle straight/curved
+                    edge[2] = 1 - edge[2]
+                    self.update(); self.changed.emit()
+                    return
+                new.append(edge[2])
+            self.pts.insert(i, new)
         self.drag = i
         self.update()
 
     def mouseMoveEvent(self, e):
-        if self.drag is not None:
-            self.pts[self.drag] = self.to_mm(e.position())
+        if self.move_from is not None:
+            now = self.to_mm(e.position())
+            dr = max(now[0]-self.move_from[0], -min(p[0] for p in self.pts))
+            for p in self.pts:
+                p[0] += dr
+                p[1] += now[1]-self.move_from[1]
+            self.move_from = now
+            self.update(); self.changed.emit()
+        elif self.drag is not None:
+            self.pts[self.drag][:2] = self.to_mm(e.position())
             self.update(); self.changed.emit()
 
     def mouseReleaseEvent(self, _):
-        self.drag = None
+        self.drag = self.move_from = None
+        if self.before is not None and self.before != self.pts:
+            self.history = self.history[-99:] + [self.before]  # one step per click or drag
+        self.before = None
         self.changed.emit()
 
 
@@ -230,26 +346,36 @@ class App(W.QMainWindow):
         self.timer = QtCore.QTimer(singleShot=True, interval=150)
         self.timer.timeout.connect(self.rebuild)
 
-        self.body = Editor([[60, 20], [90, 70], [70, 140], [40, 200],
-                            [37, 199], [67, 139], [87, 70], [57, 20]], False)
+        self.bodies, self.next_id, self.shown = [], 1, set()
+        self.body = Editor([[0, 0, 0], [10, 0, 0], [10, 10, 0]], False)
         self.path = Editor([[0, 195], [0, 240], [50, 260], [110, 235]], True)
-        self.use_body, self.use_tube = W.QCheckBox("Show body"), W.QCheckBox("Show tube")
-        self.use_body.setChecked(True); self.use_tube.setChecked(True)
+        self.use_tube = W.QCheckBox("Show tube")
+        self.use_tube.setChecked(True)
         self.diam, self.twall = spin(2, 80, 14), spin(0.4, 20, 2, 0.2)
 
         tabs = W.QTabWidget()
-        self.smooth = W.QCheckBox("Smooth curves")
-        self.smooth.toggled.connect(self.set_smooth)
-        tabs.addTab(self.page(self.use_body, self.body, [("", self.smooth)]), "Body")
+        tabs.addTab(self.body_page(), "Bodies")
         tabs.addTab(self.page(self.use_tube, self.path,
                               [("Diameter, mm", self.diam), ("Wall, mm", self.twall)]), "Tube")
         tabs.addTab(self.decor_page(), "Decoration")
 
+        undo = QtGui.QShortcut(QtGui.QKeySequence.Undo, self)
+        undo.activated.connect(lambda: tabs.currentIndex() < 2
+                               and (self.body, self.path)[tabs.currentIndex()].undo())
+
         side = W.QWidget(); v = W.QVBoxLayout(side); v.addWidget(tabs)
         row = W.QHBoxLayout(); v.addLayout(row)
-        for name, fn in (("Open", self.open), ("Save", self.save), ("Export STL", self.export)):
+        for name, fn in (("Open", self.open), ("Save", self.save), ("Export", self.export)):
             b = W.QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
         self.view = QtInteractor(self)
+        self.view.enable_anti_aliasing()
+        self.detail = W.QComboBox()
+        self.detail.addItems(["Preview: draft", "Preview: normal", "Preview: fine (slower)"])
+        self.detail.setCurrentIndex(1)
+        self.detail.currentIndexChanged.connect(self.timer.start)
+        v.addWidget(self.detail)
+        self.live = W.QCheckBox("Update 3D while dragging")
+        v.addWidget(self.live)
         split = W.QSplitter()
         split.addWidget(side); split.addWidget(self.view.interactor)
         split.setSizes([400, 800])
@@ -259,8 +385,9 @@ class App(W.QMainWindow):
             e.changed.connect(self.timer.start)
         for s in (self.diam, self.twall):
             s.valueChanged.connect(self.timer.start)
-        for c in (self.use_body, self.use_tube):
+        for c in (self.use_tube,):
             c.toggled.connect(self.timer.start)
+        self.add_body()
         self.add_layer()
 
     def page(self, check, editor, fields):
@@ -271,9 +398,111 @@ class App(W.QMainWindow):
             form.addRow(label, s)
         return w
 
-    def set_smooth(self, on):
-        self.body.smooth = on
-        self.body.update()
+    def body_page(self):
+        w = W.QWidget(); v = W.QVBoxLayout(w)
+        self.blist = W.QListWidget(); self.blist.setMaximumHeight(90); v.addWidget(self.blist)
+        def buttons(items):
+            row = W.QHBoxLayout(); v.addLayout(row)
+            for name, fn in items:
+                b = W.QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
+        buttons((("Add", lambda: self.add_body()), ("Duplicate", self.copy_body),
+                 ("Remove", self.remove_body)))
+        buttons((("Color", self.pick_color), ("Texture", self.pick_texture),
+                 ("No texture", lambda: self.set_body(texture=""))))
+        self.move = W.QPushButton("Move body tool (drag anywhere)")
+        self.move.setCheckable(True)
+        self.move.toggled.connect(self.set_move)
+        v.addWidget(self.move)
+        v.addWidget(self.body, 1)
+        v.addWidget(W.QLabel("Shift+click edge: straight/curved. Ctrl+drag: move body."))
+        buttons((("All straight", lambda: self.all_edges(0)), ("All curved", lambda: self.all_edges(1))))
+        self.visible = W.QCheckBox("Show this body")
+        self.repeat = spin(1, 50, 1)
+        form = W.QFormLayout(); v.addLayout(form)
+        form.addRow("Texture repeats", self.repeat)
+        form.addRow(self.visible)
+        self.visible.toggled.connect(lambda on: self.set_body(visible=on))
+        self.repeat.valueChanged.connect(lambda x: self.set_body(repeat=x))
+        self.blist.currentRowChanged.connect(self.show_body)
+        return w
+
+    def set_move(self, on):
+        self.body.move_mode = on
+        self.body.setCursor(QtCore.Qt.SizeAllCursor if on else QtCore.Qt.ArrowCursor)
+
+    def current(self):
+        i = self.blist.currentRow()
+        return self.bodies[i] if 0 <= i < len(self.bodies) else None
+
+    def add_body(self, data=None):
+        n = self.next_id
+        z = 20 + 30*len(self.bodies)
+        B = dict(id=n, name=f"Body {n}", color="#e8dcc0", texture="", repeat=1.0, visible=True,
+                 pts=[[r, h, 0] for r, h in ((60, z), (80, z+40), (77, z+40), (57, z))])
+        B.update(data or {})
+        B["history"] = []
+        self.next_id = max(n, B["id"]) + 1
+        self.bodies.append(B)
+        self.blist.addItem(B["name"])
+        self.target.addItem(B["name"], B["id"])
+        self.blist.setCurrentRow(len(self.bodies)-1)
+        self.timer.start()
+
+    def copy_body(self):
+        src = self.current()
+        if src:
+            n = self.next_id
+            data = {k: v for k, v in src.items() if k != "history"}
+            data.update(id=n, name=f"Body {n}", pts=[[r, z+20, c] for r, z, c in src["pts"]])
+            self.add_body(data)
+            for L in [L for L in self.layers if L["target"] == src["id"]]:
+                self.add_layer({**{k: v for k, v in L.items() if not k.startswith("_")}, "target": n})
+
+    def remove_body(self):
+        i = self.blist.currentRow()
+        if i < 0 or len(self.bodies) == 1:
+            return
+        gone = self.bodies.pop(i)["id"]
+        self.target.removeItem(self.target.findData(gone))
+        for k in reversed(range(len(self.layers))):
+            if self.layers[k]["target"] == gone:
+                del self.layers[k]
+                self.list.takeItem(k)
+        self.blist.takeItem(i)
+        self.show_body(self.blist.currentRow())
+        self.show_layer(self.list.currentRow())
+        self.timer.start()
+
+    def show_body(self, i):
+        B = self.current()
+        if not B:
+            return
+        self.body.pts, self.body.history = B["pts"], B["history"]
+        for x, set_value, key in ((self.visible, self.visible.setChecked, "visible"),
+                                  (self.repeat, self.repeat.setValue, "repeat")):
+            x.blockSignals(True); set_value(B[key]); x.blockSignals(False)
+        self.timer.start()
+
+    def set_body(self, **change):
+        if self.current():
+            self.current().update(change)
+            self.timer.start()
+
+    def pick_color(self):
+        c = W.QColorDialog.getColor(QtGui.QColor(self.current()["color"]), self)
+        if c.isValid():
+            self.set_body(color=c.name(), texture="")
+
+    def pick_texture(self):
+        f, _ = W.QFileDialog.getOpenFileName(self, "Texture", "", "Images (*.png *.jpg *.jpeg *.bmp)")
+        if f:
+            self.set_body(texture=f)
+
+    def all_edges(self, value):
+        B = self.current()
+        B["history"].append([list(p) for p in B["pts"]])
+        for p in B["pts"]:
+            p[2] = value
         self.timer.start()
 
     def decor_page(self):
@@ -284,7 +513,7 @@ class App(W.QMainWindow):
                          ("Load image", self.pick_image)):
             b = W.QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
         form = W.QFormLayout(); v.addLayout(form)
-        self.target = W.QComboBox(); self.target.addItems(["body", "tube"])
+        self.target = W.QComboBox(); self.target.addItem("Tube", "tube")
         self.invert = W.QCheckBox()
         form.addRow("Apply to", self.target)
         self.fields = {}
@@ -292,7 +521,8 @@ class App(W.QMainWindow):
                 ("count", "Repeats around", 1, 100, 8), ("height", "Height, mm", -10, 20, 2.5),
                 ("start", "From, % of profile", 0, 100, 8), ("end", "To, % of profile", 0, 100, 40),
                 ("fill", "Tile width, %", 5, 100, 90), ("shift", "Rotate, % of tile", -100, 100, 0),
-                ("twist", "Twist, % of tile", -500, 500, 0)):
+                ("twist", "Twist, % of tile", -500, 500, 0),
+                ("smooth", "Smoothing", 0, 10, 2)):
             s = self.fields[key] = spin(lo, hi, val)
             if key == "count":
                 s.setDecimals(0)
@@ -300,15 +530,16 @@ class App(W.QMainWindow):
             form.addRow(label, s)
         form.addRow("Invert gray", self.invert)
         self.defaults = {k: s.value() for k, s in self.fields.items()}
-        self.target.currentTextChanged.connect(self.store_layer)
+        self.target.currentIndexChanged.connect(self.store_layer)
         self.invert.toggled.connect(self.store_layer)
         self.list.currentRowChanged.connect(self.show_layer)
         return w
 
     def add_layer(self, data=None):
         L = dict(data) if isinstance(data, dict) else dict(
-            self.defaults, target="body", invert=False, image="")
+            self.defaults, target=self.current()["id"], invert=False, image="")
         try:
+            L.setdefault("smooth", 2.0)
             L["_img"] = load_image(L["image"]) if L["image"] else default_image()
         except OSError:
             W.QMessageBox.warning(self, "Image not found", L["image"])
@@ -333,14 +564,14 @@ class App(W.QMainWindow):
         widgets = [*self.fields.values(), self.target, self.invert]
         for x in widgets: x.blockSignals(True)
         for k, s in self.fields.items(): s.setValue(L[k])
-        self.target.setCurrentText(L["target"]); self.invert.setChecked(L["invert"])
+        self.target.setCurrentIndex(self.target.findData(L["target"])); self.invert.setChecked(L["invert"])
         for x in widgets: x.blockSignals(False)
 
     def store_layer(self, *_):
         i = self.list.currentRow()
         if i >= 0:
             self.layers[i].update({k: s.value() for k, s in self.fields.items()},
-                                  target=self.target.currentText(), invert=self.invert.isChecked())
+                                  target=self.target.currentData(), invert=self.invert.isChecked())
             self.timer.start()
 
     def pick_image(self):
@@ -351,41 +582,75 @@ class App(W.QMainWindow):
             self.list.item(i).setText(f)
             self.timer.start()
 
-    def meshes(self, nu, nv):
-        out = {}
-        if self.use_body.isChecked():
-            out["body"] = revolve(self.body.pts, self.layers, nu, nv,
-                                  self.body.smooth)
+    def around(self, target, base, per_tile):
+        """Mesh columns: enough vertices for every repeated tile."""
+        count = max([L["count"] for L in self.layers if L["target"] == target], default=0)
+        return int(min(max(base, count*per_tile), 1800))
+
+    def parts(self, nu, nv, per_tile):
+        """(name, geometry, color, texture, repeat) for everything visible."""
+        out = [(B["name"], revolve(B["pts"], self.layers, B["id"],
+                                   self.around(B["id"], nu, per_tile), nv),
+                B["color"], B["texture"], B["repeat"]) for B in self.bodies if B["visible"]]
         if self.use_tube.isChecked():
-            out["tube"] = tube(self.path.pts, self.diam.value(), self.twall.value(),
-                               self.layers, max(nu//3, 48), nv)
+            out.append(("tube", tube(self.path.pts, self.diam.value(), self.twall.value(),
+                                     self.layers, self.around("tube", nu//3, per_tile), nv), "#b89050", "", 1))
         return out
 
+    def quality(self):
+        dragging = any(e.drag is not None or e.move_from is not None
+                       for e in (self.body, self.path))
+        levels = ((240, 150, 32), (480, 300, 80), (720, 500, 128))  # around, along, per tile
+        return levels[0 if dragging else self.detail.currentIndex()]
+
+    def waiting_for_release(self):
+        return not self.live.isChecked() and any(
+            e.drag is not None or e.move_from is not None for e in (self.body, self.path))
+
     def rebuild(self):
-        self.body.bands = [(L["start"], L["end"]) for L in self.layers if L["target"] == "body"]
+        if self.waiting_for_release():
+            return  # releasing the mouse triggers another rebuild
+        B = self.current()
+        self.body.ghosts = [o["pts"] for o in self.bodies if o is not B and o["visible"]]
+        self.body.bands = [(L["start"], L["end"]) for L in self.layers if L["target"] == B["id"]]
         self.body.update()
-        found = self.meshes(360, 200)
-        for name, color in (("body", "#e8dcc0"), ("tube", "#b89050")):
-            if name in found:
-                self.view.add_mesh(found[name], name=name, color=color, smooth_shading=True,
-                                   split_sharp_edges=True, reset_camera=False)
-            else:
-                self.view.remove_actor(name)
+        names = set()
+        for name, geo, color, tex, repeat in self.parts(*self.quality()):
+            options = dict(color=color)
+            if tex and Path(tex).exists():
+                texture = pv.read_texture(tex)
+                texture.repeat = True
+                geo, options = textured(geo, repeat), dict(texture=texture)
+            elif not isinstance(geo, pv.PolyData):
+                geo = closed_mesh(geo)
+            self.view.add_mesh(geo, name=name, smooth_shading=True, split_sharp_edges=True, feature_angle=60,
+                               reset_camera=False, **options)
+            names.add(name)
+        for name in self.shown - names:
+            self.view.remove_actor(name)
+        self.shown = names
         if self.first:
             self.view.reset_camera(); self.view.view_isometric(); self.first = False
 
     def export(self):
-        f, _ = W.QFileDialog.getSaveFileName(self, "Export", "lamp.stl", "STL (*.stl)")
-        if f:
-            parts = list(self.meshes(900, 500).values())
-            if parts:
-                pv.merge(parts, merge_points=False).save(f)
+        f, kind = W.QFileDialog.getSaveFileName(
+            self, "Export", "lamp.stl", "STL, one file per part (*.stl);;OBJ with colors (*.obj)")
+        if not f:
+            return
+        if kind.startswith("OBJ"):
+            write_obj(Path(f).with_suffix(".obj"), self.parts(480, 350, 96))
+            return
+        base = Path(f).with_suffix("")
+        for name, geo, *_ in self.parts(900, 600, 128):
+            mesh = geo if isinstance(geo, pv.PolyData) else closed_mesh(geo)
+            mesh.save(f"{base}_{name.replace(' ', '_')}.stl")
 
     def save(self):
         f, _ = W.QFileDialog.getSaveFileName(self, "Save", "lamp.json", "JSON (*.json)")
         if f:
-            data = dict(body=self.body.pts, smooth=self.body.smooth, path=self.path.pts, diam=self.diam.value(), twall=self.twall.value(),
-                        layers=[{k: v for k, v in L.items() if k != "_img"} for L in self.layers])
+            data = dict(bodies=[{k: v for k, v in B.items() if k != "history"}
+                                for B in self.bodies], path=self.path.pts, diam=self.diam.value(), twall=self.twall.value(),
+                        layers=[{k: v for k, v in L.items() if not k.startswith("_")} for L in self.layers])
             with open(f, "w") as out:
                 json.dump(data, out, indent=1)
 
@@ -395,13 +660,21 @@ class App(W.QMainWindow):
             return
         with open(f) as src:
             d = json.load(src)
-        self.body.pts[:], self.path.pts[:] = d["body"], d["path"]
+        if "bodies" not in d:
+            W.QMessageBox.warning(self, "Old project", "This file is from an earlier version.")
+            return
+        self.path.pts[:] = d["path"]
+        self.path.history.clear()
         self.diam.setValue(d["diam"]); self.twall.setValue(d["twall"])
-        self.smooth.setChecked(d.get("smooth", False))
         self.layers.clear(); self.list.clear()
+        self.bodies.clear(); self.blist.clear()
+        while self.target.count() > 1:
+            self.target.removeItem(1)
+        for B in d["bodies"]:
+            self.add_body(B)
         for L in d["layers"]:
             self.add_layer(L)
-        self.body.update(); self.path.update(); self.timer.start()
+        self.path.update()
 
 
 if __name__ == "__main__":

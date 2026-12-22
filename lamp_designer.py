@@ -164,6 +164,13 @@ def tube(pts, diameter, wall, layers, nu, nv):
     return closed_mesh(np.vstack([outer, inner[::-1]]))
 
 
+def simplify(mesh, reduction):
+    """Fewer triangles, mostly in flat areas. Falls back if it would open holes."""
+    small = mesh.decimate(reduction, volume_preservation=True)
+    if small.n_open_edges > mesh.n_open_edges:
+        small = mesh.decimate_pro(reduction, preserve_topology=True)
+    return small
+
 def textured(verts, repeat):
     """Preview mesh with a duplicated seam, so a texture can wrap around."""
     V = np.pad(verts, ((0, 1), (0, 1), (0, 0)), mode="wrap")
@@ -227,48 +234,115 @@ class Editor(W.QWidget):
         self.move_from, self.move_mode = None, False
         self.setMinimumSize(340, 300)
         self.history, self.before = [], None
+        self.k, self.cx, self.cz = None, 0, 0
+        self.tool, self.pan, self.mouse = None, None, [0, 0]
+        self.setMouseTracking(True)
 
-    def scale(self):
-        return min(self.width()/320, self.height()/270)
+    bp = {}  # blueprint shared by both editors: path, pm, s (mm/px), x, z (top left), opacity
+
+    def fit(self):
+        p = np.array([q[:2] for q in self.pts] + [[0, 0]], float)
+        lo, hi = p.min(0), p.max(0)
+        if self.bp:
+            w, h = self.bp["pm"].width()*self.bp["s"], self.bp["pm"].height()*self.bp["s"]
+            lo = np.minimum(lo, [self.bp["x"], self.bp["z"]-h])
+            hi = np.maximum(hi, [self.bp["x"]+w, self.bp["z"]])
+        size = np.maximum(hi-lo, 20)*1.15
+        self.k = min(self.width()/size[0], self.height()/size[1])
+        self.cx, self.cz = (lo+hi)/2
+        self.update()
 
     def to_px(self, p):
-        k = self.scale()
-        return QtCore.QPointF(self.width()/2 + p[0]*k, self.height() - 10*k - p[1]*k)
+        return QtCore.QPointF(self.width()/2 + (p[0]-self.cx)*self.k,
+                              self.height()/2 - (p[1]-self.cz)*self.k)
+
+    def raw(self, q):
+        return [self.cx + (q.x()-self.width()/2)/self.k, self.cz - (q.y()-self.height()/2)/self.k]
 
     def to_mm(self, q):
-        k = self.scale()
-        x = (q.x() - self.width()/2)/k
-        return [x if self.neg else max(x, 0), (self.height() - 10*k - q.y())/k]
+        x, z = self.raw(q)
+        return [x if self.neg else max(x, 0), z]
+
+    def wheelEvent(self, e):
+        q = e.position()
+        before = self.raw(q)
+        self.k = float(np.clip(self.k * 1.2**(e.angleDelta().y()/120), 0.3, 200))
+        after = self.raw(q)
+        self.cx += before[0]-after[0]
+        self.cz += before[1]-after[1]
+        self.update()
 
     def paintEvent(self, _):
+        if self.k is None:
+            self.fit()
         g = QtGui.QPainter(self)
         g.setRenderHint(QtGui.QPainter.Antialiasing)
+        g.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
         g.fillRect(self.rect(), QtGui.QColor("#20242b"))
-        for mm in range(-150, 301, 50):
-            g.setPen(QtGui.QColor("#3a404a"))
-            g.drawLine(self.to_px((mm, -10)), self.to_px((mm, 300)))
-            g.drawLine(self.to_px((-160, mm)), self.to_px((160, mm)))
-            g.setPen(QtGui.QColor("#808896"))
-            g.drawText(self.to_px((mm, -8)), str(mm))
+        if self.bp:
+            pm, s = self.bp["pm"], self.bp["s"]*self.k
+            g.setOpacity(self.bp["opacity"])
+            corner = self.to_px((self.bp["x"], self.bp["z"]))
+            g.drawPixmap(QtCore.QRectF(corner, QtCore.QSizeF(pm.width()*s, pm.height()*s)),
+                         pm, QtCore.QRectF(pm.rect()))
+            g.setOpacity(1)
+        step = next((s for s in (1, 2, 5, 10, 20, 50, 100, 200) if s*self.k >= 35), 500)
+        (x0, z1), (x1, z0) = self.raw(QtCore.QPointF(0, 0)), self.raw(QtCore.QPointF(self.width(), self.height()))
+        for x in np.arange(np.floor(x0/step)*step, x1, step):
+            px = self.to_px((x, 0)).x()
+            g.setPen(QtGui.QColor(128, 136, 150, 70))
+            g.drawLine(QtCore.QPointF(px, 0), QtCore.QPointF(px, self.height()))
+            g.setPen(QtGui.QColor("#a0a8b6"))
+            g.drawText(QtCore.QPointF(px+2, self.height()-3), f"{x:g}")
+        for z in np.arange(np.floor(z0/step)*step, z1, step):
+            py = self.to_px((0, z)).y()
+            g.setPen(QtGui.QColor(128, 136, 150, 70))
+            g.drawLine(QtCore.QPointF(0, py), QtCore.QPointF(self.width(), py))
+            g.setPen(QtGui.QColor("#a0a8b6"))
+            g.drawText(QtCore.QPointF(2, py-2), f"{z:g}")
         g.setPen(QtGui.QPen(QtGui.QColor("#e06060"), 1, QtCore.Qt.DashLine))
-        g.drawLine(self.to_px((0, -10)), self.to_px((0, 300)))
-        g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
+        g.drawLine(self.to_px((0, z0)), self.to_px((0, z1)))
+        yellow = QtGui.QPen(QtGui.QColor("#ffcc66"), 2)
         if self.closed:
-            g.setPen(QtGui.QPen(QtGui.QColor("#606a78"), 1))
+            g.setPen(QtGui.QColor("#606a78"))
             for other in self.ghosts:
                 g.drawPolygon([self.to_px(p) for p in section(other, 200)[0]])
-            g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
-            c, s = section(self.pts, 600)
+            c, s = section(self.pts, 2000)
+            g.setPen(yellow)
             g.drawPolygon([self.to_px(p) for p in c])
             g.setPen(QtGui.QPen(QtGui.QColor("#50d0ff"), 4))
             for a, b in self.bands:
                 g.drawPoints([self.to_px(p) for p in c[(s >= a/100) & (s <= b/100)]])
-            g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
+            g.setPen(yellow)
             g.drawText(self.to_px(self.pts[0]) + QtCore.QPointF(8, 12), "start")
         else:
-            g.drawPolyline([self.to_px(p) for p in spline(self.pts, 200)])
+            g.setPen(yellow)
+            g.drawPolyline([self.to_px(p) for p in spline(self.pts, 1000)])
         for p in self.pts:
             g.drawEllipse(self.to_px(p), 5, 5)
+        g.setPen(QtGui.QColor("white"))
+        hint = {"cal1": "Click the first end of a known length", "cal2": "Click the second end",
+                "zero": "Click the point that is x=0 (lamp axis), z=0 (base)",
+                "move": "Drag the blueprint"}.get(self.tool, "")
+        g.drawText(6, 16, f"x {self.mouse[0]:.1f}  z {self.mouse[1]:.1f} mm   {hint}")
+
+    def blueprint_click(self, p):
+        if self.tool == "cal1":
+            self.first_point, self.tool = p, "cal2"
+        elif self.tool == "cal2":
+            a, self.tool = self.first_point, None
+            now = float(np.hypot(p[0]-a[0], p[1]-a[1]))
+            real, ok = W.QInputDialog.getDouble(self, "Calibrate", "Real length, mm", now, 0.1, 1e5, 2)
+            if ok and now > 0:
+                k = real/now
+                self.bp.update(s=self.bp["s"]*k, x=a[0]+(self.bp["x"]-a[0])*k,
+                               z=a[1]+(self.bp["z"]-a[1])*k)
+        elif self.tool == "zero":
+            self.bp.update(x=self.bp["x"]-p[0], z=self.bp["z"]-p[1])
+            self.cx -= p[0]
+            self.cz -= p[1]
+            self.tool = None
+        self.update()
 
     def undo(self):
         if self.drag is None and self.history:
@@ -276,6 +350,16 @@ class Editor(W.QWidget):
             self.update(); self.changed.emit()
 
     def mousePressEvent(self, e):
+        q, left = e.position(), e.button() == QtCore.Qt.LeftButton
+        if e.button() == QtCore.Qt.MiddleButton or (left and e.modifiers() & QtCore.Qt.AltModifier):
+            self.pan = q
+            return
+        if self.tool and self.bp:
+            if left and self.tool == "move":
+                self.pan = q
+            elif left:
+                self.blueprint_click(self.raw(q))
+            return
         if self.before is None:
             self.before = [list(p) for p in self.pts]
         q = e.position()
@@ -312,6 +396,18 @@ class Editor(W.QWidget):
         self.update()
 
     def mouseMoveEvent(self, e):
+        self.mouse = self.raw(e.position())
+        self.update()
+        if self.pan is not None:
+            d = (e.position()-self.pan)/self.k
+            self.pan = e.position()
+            if self.tool == "move":
+                self.bp["x"] += d.x()
+                self.bp["z"] -= d.y()
+            else:
+                self.cx -= d.x()
+                self.cz += d.y()
+            return
         if self.move_from is not None:
             now = self.to_mm(e.position())
             dr = max(now[0]-self.move_from[0], -min(p[0] for p in self.pts))
@@ -325,6 +421,11 @@ class Editor(W.QWidget):
             self.update(); self.changed.emit()
 
     def mouseReleaseEvent(self, _):
+        if self.pan is not None or self.tool:
+            if self.pan is not None and self.tool == "move":
+                self.tool = None
+            self.pan = None
+            return
         self.drag = self.move_from = None
         if self.before is not None and self.before != self.pts:
             self.history = self.history[-99:] + [self.before]  # one step per click or drag
@@ -376,7 +477,23 @@ class App(W.QMainWindow):
         v.addWidget(self.detail)
         self.live = W.QCheckBox("Update 3D while dragging")
         v.addWidget(self.live)
-        split = W.QSplitter()
+        def buttons(items):
+            row = W.QHBoxLayout(); v.addLayout(row)
+            for name, fn in items:
+                b = W.QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
+        buttons((("Blueprint…", self.pick_blueprint), ("Calibrate", lambda: self.tool("cal1")),
+                 ("Set zero", lambda: self.tool("zero")), ("Move print", lambda: self.tool("move")),
+                 ("Remove print", self.remove_blueprint)))
+        self.opacity = W.QSlider(QtCore.Qt.Horizontal)
+        self.opacity.setRange(5, 100); self.opacity.setValue(50)
+        self.opacity.valueChanged.connect(self.set_opacity)
+        row = W.QHBoxLayout(); v.addLayout(row)
+        row.addWidget(W.QLabel("Blueprint opacity")); row.addWidget(self.opacity)
+        self.big = W.QPushButton("Big editor"); self.big.setCheckable(True)
+        self.big.toggled.connect(self.set_big)
+        row.addWidget(self.big)
+        buttons((("Fit view (both editors)", self.fit_views),))
+        split = self.split = W.QSplitter()
         split.addWidget(side); split.addWidget(self.view.interactor)
         split.setSizes([400, 800])
         self.setCentralWidget(split)
@@ -397,6 +514,57 @@ class App(W.QMainWindow):
         for label, s in fields:
             form.addRow(label, s)
         return w
+
+    def set_big(self, on):
+        w = self.split.width()
+        self.split.setSizes([int(w*0.75), int(w*0.25)] if on else [400, w-400])
+
+    def editors(self):
+        return self.body, self.path
+
+    def fit_views(self):
+        for e in self.editors():
+            e.k = None
+            e.update()
+
+    def tool(self, name):
+        if not Editor.bp:
+            return
+        for e in self.editors():
+            e.tool = name
+            e.update()
+
+    def set_opacity(self, value):
+        if Editor.bp:
+            Editor.bp["opacity"] = value/100
+            for e in self.editors():
+                e.update()
+
+    def load_blueprint(self, data):
+        pm = QtGui.QPixmap(data["path"])
+        if pm.isNull():
+            W.QMessageBox.warning(self, "Blueprint", "Cannot read " + data["path"])
+            return
+        Editor.bp.clear()
+        Editor.bp.update(data, pm=pm)
+
+    def pick_blueprint(self):
+        f, _ = W.QFileDialog.getOpenFileName(self, "Blueprint", "", "Images (*.png *.jpg *.jpeg *.bmp *.tif)")
+        pm = QtGui.QPixmap(f) if f else QtGui.QPixmap()
+        if pm.isNull():
+            return
+        h, ok = W.QInputDialog.getDouble(
+            self, "Scale", "Height of the whole image in mm\n(Cancel to calibrate later)", 300, 1, 1e5, 1)
+        s = (h if ok else 300)/pm.height()
+        self.load_blueprint(dict(path=f, s=s, x=-pm.width()*s/2, z=pm.height()*s,
+                                 opacity=self.opacity.value()/100))
+        self.fit_views()
+
+    def remove_blueprint(self):
+        Editor.bp.clear()
+        for e in self.editors():
+            e.tool = None
+            e.update()
 
     def body_page(self):
         w = W.QWidget(); v = W.QVBoxLayout(w)
@@ -640,15 +808,30 @@ class App(W.QMainWindow):
         if kind.startswith("OBJ"):
             write_obj(Path(f).with_suffix(".obj"), self.parts(480, 350, 96))
             return
-        base = Path(f).with_suffix("")
-        for name, geo, *_ in self.parts(900, 600, 128):
-            mesh = geo if isinstance(geo, pv.PolyData) else closed_mesh(geo)
-            mesh.save(f"{base}_{name.replace(' ', '_')}.stl")
+        percent, ok = W.QInputDialog.getInt(
+            self, "Simplify mesh", "Remove this % of triangles (0 = full detail)", 80, 0, 98)
+        if not ok:
+            return
+        base, report = Path(f).with_suffix(""), []
+        W.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            for name, geo, *_ in self.parts(900, 600, 128):
+                mesh = geo if isinstance(geo, pv.PolyData) else closed_mesh(geo)
+                before = mesh.n_cells
+                if percent:
+                    mesh = simplify(mesh, percent/100)
+                out = Path(f"{base}_{name.replace(' ', '_')}.stl")
+                mesh.save(out)
+                report.append(f"{out.name}: {before:,} → {mesh.n_cells:,} triangles, "
+                              f"{out.stat().st_size/1e6:.1f} MB")
+        finally:
+            W.QApplication.restoreOverrideCursor()
+        W.QMessageBox.information(self, "Exported", "\n".join(report) or "Nothing visible to export.")
 
     def save(self):
         f, _ = W.QFileDialog.getSaveFileName(self, "Save", "lamp.json", "JSON (*.json)")
         if f:
-            data = dict(bodies=[{k: v for k, v in B.items() if k != "history"}
+            data = dict(blueprint={k: v for k, v in Editor.bp.items() if k != "pm"}, bodies=[{k: v for k, v in B.items() if k != "history"}
                                 for B in self.bodies], path=self.path.pts, diam=self.diam.value(), twall=self.twall.value(),
                         layers=[{k: v for k, v in L.items() if not k.startswith("_")} for L in self.layers])
             with open(f, "w") as out:
@@ -674,7 +857,11 @@ class App(W.QMainWindow):
             self.add_body(B)
         for L in d["layers"]:
             self.add_layer(L)
-        self.path.update()
+        Editor.bp.clear()
+        if d.get("blueprint"):
+            self.opacity.setValue(round(d["blueprint"]["opacity"]*100))
+            self.load_blueprint(d["blueprint"])
+        self.fit_views()
 
 
 if __name__ == "__main__":

@@ -26,6 +26,20 @@ def normals(c):
     t /= np.linalg.norm(t, axis=1)[:, None] + 1e-12
     return np.c_[t[:, 1], -t[:, 0]]
 
+def section(pts, n):
+    """Closed polygon (counter-clockwise, first point kept): samples and position 0..1."""
+    p = np.array(pts, float)
+    x, z = p.T
+    if np.sum(x*np.roll(z, -1) - np.roll(x, -1)*z) < 0:
+        p = np.vstack([p[:1], p[:0:-1]])
+    d = np.roll(p, -1, 0) - p
+    length = np.linalg.norm(d, axis=1)
+    counts = np.maximum(2, np.ceil(n*length/length.sum())).astype(int)
+    c = np.vstack([a + e*np.linspace(0, 1, k, endpoint=False)[:, None]
+                   for a, e, k in zip(p, d, counts)])
+    step = np.linalg.norm(np.roll(c, -1, 0) - c, axis=1)
+    return c, np.r_[0, np.cumsum(step)[:-1]] / step.sum()
+
 def default_image():
     y, x = np.mgrid[-1:1:256j, -1:1:256j]
     r, a = np.hypot(x, y), np.arctan2(y, x)
@@ -77,17 +91,17 @@ def closed_mesh(verts):
         tri = tri[:, ::-1]
     return pv.PolyData(pts, np.c_[np.full(len(tri), 3), tri].ravel())
 
-def revolve(pts, wall, layers, nu, nv):
-    if pts[-1][1] < pts[0][1]:
-        pts = pts[::-1]
-    c, th = spline(pts, nv), np.linspace(0, 2*np.pi, nu, endpoint=False)
-    n = normals(c)
-    h = np.maximum(heights(layers, "body", np.linspace(0, 1, nv), th), -0.7*wall)
-    outer = c[:, None, :] + n[:, None, :]*h[:, :, None]
-    inner = np.repeat((c - n*wall)[:, None, :], nu, axis=1)
-    loop = np.vstack([outer, inner[::-1]])
-    r, z = np.maximum(loop[..., 0], 0.2), loop[..., 1]
+def revolve(pts, layers, nu, nv):
+    c, s = section(pts, 2*nv)
+    th = np.linspace(0, 2*np.pi, nu, endpoint=False)
+    t = np.roll(c, -1, 0) - np.roll(c, 1, 0)
+    t /= np.linalg.norm(t, axis=1)[:, None] + 1e-12
+    n = np.c_[t[:, 1], -t[:, 0]]  # outward
+    h = heights(layers, "body", s, th)
+    v = c[:, None, :] + n[:, None, :]*h[:, :, None]
+    r, z = np.maximum(v[..., 0], 0.2), v[..., 1]
     return closed_mesh(np.stack([r*np.cos(th), r*np.sin(th), z], -1))
+
 
 def tube(pts, diameter, wall, layers, nu, nv):
     c, th = spline(pts, nv), np.linspace(0, 2*np.pi, nu, endpoint=False)
@@ -110,6 +124,7 @@ class Editor(W.QWidget):
     def __init__(self, pts, allow_negative):
         super().__init__()
         self.pts, self.neg, self.drag = pts, allow_negative, None
+        self.closed, self.bands = not allow_negative, []
         self.setMinimumSize(340, 300)
 
     def scale(self):
@@ -137,7 +152,16 @@ class Editor(W.QWidget):
         g.setPen(QtGui.QPen(QtGui.QColor("#e06060"), 1, QtCore.Qt.DashLine))
         g.drawLine(self.to_px((0, -10)), self.to_px((0, 300)))
         g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
-        g.drawPolyline([self.to_px(p) for p in spline(self.pts, 200)])
+        if self.closed:
+            g.drawPolygon([self.to_px(p) for p in self.pts])
+            c, s = section(self.pts, 600)
+            g.setPen(QtGui.QPen(QtGui.QColor("#50d0ff"), 4))
+            for a, b in self.bands:
+                g.drawPoints([self.to_px(p) for p in c[(s >= a/100) & (s <= b/100)]])
+            g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
+            g.drawText(self.to_px(self.pts[0]) + QtCore.QPointF(8, 12), "start")
+        else:
+            g.drawPolyline([self.to_px(p) for p in spline(self.pts, 200)])
         for p in self.pts:
             g.drawEllipse(self.to_px(p), 5, 5)
 
@@ -146,7 +170,7 @@ class Editor(W.QWidget):
         dist = [QtCore.QLineF(q, self.to_px(p)).length() for p in self.pts]
         i = int(np.argmin(dist))
         if e.button() == QtCore.Qt.RightButton:
-            if dist[i] < 10 and len(self.pts) > 2:
+            if dist[i] < 10 and len(self.pts) > (3 if self.closed else 2):
                 del self.pts[i]
                 self.update(); self.changed.emit()
             return
@@ -154,7 +178,7 @@ class Editor(W.QWidget):
             m = np.array(self.to_mm(q))
             def detour(k):  # insert where it lengthens the path least
                 L = lambda a, b: np.linalg.norm(np.subtract(a, b))
-                if k == 0: return L(m, self.pts[0])
+                if k == 0 and not self.closed: return L(m, self.pts[0])
                 if k == len(self.pts): return L(m, self.pts[-1])
                 a, b = self.pts[k-1], self.pts[k]
                 return L(a, m) + L(m, b) - L(a, b)
@@ -187,15 +211,15 @@ class App(W.QMainWindow):
         self.timer = QtCore.QTimer(singleShot=True, interval=150)
         self.timer.timeout.connect(self.rebuild)
 
-        self.body = Editor([[60, 20], [90, 70], [70, 140], [40, 200]], False)
+        self.body = Editor([[60, 20], [90, 70], [70, 140], [40, 200],
+                            [37, 199], [67, 139], [87, 70], [57, 20]], False)
         self.path = Editor([[0, 195], [0, 240], [50, 260], [110, 235]], True)
         self.use_body, self.use_tube = W.QCheckBox("Show body"), W.QCheckBox("Show tube")
         self.use_body.setChecked(True); self.use_tube.setChecked(True)
-        self.wall = spin(0.4, 20, 2, 0.2)
         self.diam, self.twall = spin(2, 80, 14), spin(0.4, 20, 2, 0.2)
 
         tabs = W.QTabWidget()
-        tabs.addTab(self.page(self.use_body, self.body, [("Wall, mm", self.wall)]), "Body")
+        tabs.addTab(self.page(self.use_body, self.body, []), "Body")
         tabs.addTab(self.page(self.use_tube, self.path,
                               [("Diameter, mm", self.diam), ("Wall, mm", self.twall)]), "Tube")
         tabs.addTab(self.decor_page(), "Decoration")
@@ -212,7 +236,7 @@ class App(W.QMainWindow):
 
         for e in (self.body, self.path):
             e.changed.connect(self.timer.start)
-        for s in (self.wall, self.diam, self.twall):
+        for s in (self.diam, self.twall):
             s.valueChanged.connect(self.timer.start)
         for c in (self.use_body, self.use_tube):
             c.toggled.connect(self.timer.start)
@@ -240,7 +264,7 @@ class App(W.QMainWindow):
         self.fields = {}
         for key, label, lo, hi, val in (
                 ("count", "Repeats around", 1, 100, 8), ("height", "Height, mm", -10, 20, 2.5),
-                ("start", "From, % of profile", 0, 100, 30), ("end", "To, % of profile", 0, 100, 70),
+                ("start", "From, % of profile", 0, 100, 8), ("end", "To, % of profile", 0, 100, 40),
                 ("fill", "Tile width, %", 5, 100, 90), ("shift", "Rotate, % of tile", -100, 100, 0),
                 ("twist", "Twist, % of tile", -500, 500, 0)):
             s = self.fields[key] = spin(lo, hi, val)
@@ -304,13 +328,15 @@ class App(W.QMainWindow):
     def meshes(self, nu, nv):
         out = {}
         if self.use_body.isChecked():
-            out["body"] = revolve(self.body.pts, self.wall.value(), self.layers, nu, nv)
+            out["body"] = revolve(self.body.pts, self.layers, nu, nv)
         if self.use_tube.isChecked():
             out["tube"] = tube(self.path.pts, self.diam.value(), self.twall.value(),
                                self.layers, max(nu//3, 48), nv)
         return out
 
     def rebuild(self):
+        self.body.bands = [(L["start"], L["end"]) for L in self.layers if L["target"] == "body"]
+        self.body.update()
         found = self.meshes(360, 200)
         for name, color in (("body", "#e8dcc0"), ("tube", "#b89050")):
             if name in found:
@@ -331,8 +357,7 @@ class App(W.QMainWindow):
     def save(self):
         f, _ = W.QFileDialog.getSaveFileName(self, "Save", "lamp.json", "JSON (*.json)")
         if f:
-            data = dict(body=self.body.pts, path=self.path.pts, wall=self.wall.value(),
-                        diam=self.diam.value(), twall=self.twall.value(),
+            data = dict(body=self.body.pts, path=self.path.pts, diam=self.diam.value(), twall=self.twall.value(),
                         layers=[{k: v for k, v in L.items() if k != "_img"} for L in self.layers])
             with open(f, "w") as out:
                 json.dump(data, out, indent=1)
@@ -344,7 +369,7 @@ class App(W.QMainWindow):
         with open(f) as src:
             d = json.load(src)
         self.body.pts[:], self.path.pts[:] = d["body"], d["path"]
-        self.wall.setValue(d["wall"]); self.diam.setValue(d["diam"]); self.twall.setValue(d["twall"])
+        self.diam.setValue(d["diam"]); self.twall.setValue(d["twall"])
         self.layers.clear(); self.list.clear()
         for L in d["layers"]:
             self.add_layer(L)

@@ -26,12 +26,27 @@ def normals(c):
     t /= np.linalg.norm(t, axis=1)[:, None] + 1e-12
     return np.c_[t[:, 1], -t[:, 0]]
 
-def section(pts, n):
+def round_closed(p, k=30):
+    """Closed centripetal Catmull-Rom spline through all points (no cusps)."""
+    out, m = [], len(p)
+    u = np.linspace(0, 1, k, endpoint=False)[:, None]
+    for i in range(m):
+        a, b, c, d = (p[(i+j-1) % m] for j in range(4))
+        t1, t2, t3 = (max(np.linalg.norm(y-x)**0.5, 1e-6) for x, y in ((a, b), (b, c), (c, d)))
+        m1 = c - b + t2*((b-a)/t1 - (c-a)/(t1+t2))
+        m2 = c - b + t2*((d-c)/t3 - (d-b)/(t2+t3))
+        out.append((2*u**3-3*u**2+1)*b + (u**3-2*u**2+u)*m1
+                   + (3*u**2-2*u**3)*c + (u**3-u**2)*m2)
+    return np.vstack(out)
+
+def section(pts, n, smooth=False):
     """Closed polygon (counter-clockwise, first point kept): samples and position 0..1."""
     p = np.array(pts, float)
     x, z = p.T
     if np.sum(x*np.roll(z, -1) - np.roll(x, -1)*z) < 0:
         p = np.vstack([p[:1], p[:0:-1]])
+    if smooth:
+        p = round_closed(p)
     d = np.roll(p, -1, 0) - p
     length = np.linalg.norm(d, axis=1)
     counts = np.maximum(2, np.ceil(n*length/length.sum())).astype(int)
@@ -91,8 +106,8 @@ def closed_mesh(verts):
         tri = tri[:, ::-1]
     return pv.PolyData(pts, np.c_[np.full(len(tri), 3), tri].ravel())
 
-def revolve(pts, layers, nu, nv):
-    c, s = section(pts, 2*nv)
+def revolve(pts, layers, nu, nv, smooth=False):
+    c, s = section(pts, 2*nv, smooth)
     th = np.linspace(0, 2*np.pi, nu, endpoint=False)
     t = np.roll(c, -1, 0) - np.roll(c, 1, 0)
     t /= np.linalg.norm(t, axis=1)[:, None] + 1e-12
@@ -124,7 +139,7 @@ class Editor(W.QWidget):
     def __init__(self, pts, allow_negative):
         super().__init__()
         self.pts, self.neg, self.drag = pts, allow_negative, None
-        self.closed, self.bands = not allow_negative, []
+        self.closed, self.bands, self.smooth = not allow_negative, [], False
         self.setMinimumSize(340, 300)
 
     def scale(self):
@@ -153,8 +168,12 @@ class Editor(W.QWidget):
         g.drawLine(self.to_px((0, -10)), self.to_px((0, 300)))
         g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
         if self.closed:
-            g.drawPolygon([self.to_px(p) for p in self.pts])
-            c, s = section(self.pts, 600)
+            c, s = section(self.pts, 600, self.smooth)
+            if self.smooth:  # faint control polygon
+                g.setPen(QtGui.QPen(QtGui.QColor("#707886"), 1, QtCore.Qt.DashLine))
+                g.drawPolygon([self.to_px(p) for p in self.pts])
+                g.setPen(QtGui.QPen(QtGui.QColor("#ffcc66"), 2))
+            g.drawPolygon([self.to_px(p) for p in c])
             g.setPen(QtGui.QPen(QtGui.QColor("#50d0ff"), 4))
             for a, b in self.bands:
                 g.drawPoints([self.to_px(p) for p in c[(s >= a/100) & (s <= b/100)]])
@@ -219,7 +238,9 @@ class App(W.QMainWindow):
         self.diam, self.twall = spin(2, 80, 14), spin(0.4, 20, 2, 0.2)
 
         tabs = W.QTabWidget()
-        tabs.addTab(self.page(self.use_body, self.body, []), "Body")
+        self.smooth = W.QCheckBox("Smooth curves")
+        self.smooth.toggled.connect(self.set_smooth)
+        tabs.addTab(self.page(self.use_body, self.body, [("", self.smooth)]), "Body")
         tabs.addTab(self.page(self.use_tube, self.path,
                               [("Diameter, mm", self.diam), ("Wall, mm", self.twall)]), "Tube")
         tabs.addTab(self.decor_page(), "Decoration")
@@ -249,6 +270,11 @@ class App(W.QMainWindow):
         for label, s in fields:
             form.addRow(label, s)
         return w
+
+    def set_smooth(self, on):
+        self.body.smooth = on
+        self.body.update()
+        self.timer.start()
 
     def decor_page(self):
         w = W.QWidget(); v = W.QVBoxLayout(w)
@@ -328,7 +354,8 @@ class App(W.QMainWindow):
     def meshes(self, nu, nv):
         out = {}
         if self.use_body.isChecked():
-            out["body"] = revolve(self.body.pts, self.layers, nu, nv)
+            out["body"] = revolve(self.body.pts, self.layers, nu, nv,
+                                  self.body.smooth)
         if self.use_tube.isChecked():
             out["tube"] = tube(self.path.pts, self.diam.value(), self.twall.value(),
                                self.layers, max(nu//3, 48), nv)
@@ -357,7 +384,7 @@ class App(W.QMainWindow):
     def save(self):
         f, _ = W.QFileDialog.getSaveFileName(self, "Save", "lamp.json", "JSON (*.json)")
         if f:
-            data = dict(body=self.body.pts, path=self.path.pts, diam=self.diam.value(), twall=self.twall.value(),
+            data = dict(body=self.body.pts, smooth=self.body.smooth, path=self.path.pts, diam=self.diam.value(), twall=self.twall.value(),
                         layers=[{k: v for k, v in L.items() if k != "_img"} for L in self.layers])
             with open(f, "w") as out:
                 json.dump(data, out, indent=1)
@@ -370,6 +397,7 @@ class App(W.QMainWindow):
             d = json.load(src)
         self.body.pts[:], self.path.pts[:] = d["body"], d["path"]
         self.diam.setValue(d["diam"]); self.twall.setValue(d["twall"])
+        self.smooth.setChecked(d.get("smooth", False))
         self.layers.clear(); self.list.clear()
         for L in d["layers"]:
             self.add_layer(L)

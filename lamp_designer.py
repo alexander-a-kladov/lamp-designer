@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Lamp designer.  pip install numpy pillow PySide6 pyvista pyvistaqt"""
-import json, shutil, sys
+import json, multiprocessing, queue, shutil, sys
 from pathlib import Path
 import numpy as np
 from PIL import Image
 import pyvista as pv
+import vtk
 from pyvistaqt import QtInteractor
 from PySide6 import QtCore, QtGui, QtWidgets as W
 
@@ -164,12 +165,45 @@ def tube(pts, diameter, wall, layers, nu, nv):
     return closed_mesh(np.vstack([outer, inner[::-1]]))
 
 
-def simplify(mesh, reduction):
+def simplify(mesh, reduction, tell):
     """Fewer triangles, mostly in flat areas. Falls back if it would open holes."""
-    small = mesh.decimate(reduction, volume_preservation=True)
+    def run(filt):
+        filt.SetInputData(mesh)
+        filt.SetTargetReduction(reduction)
+        filt.AddObserver("ProgressEvent", lambda obj, _: tell(obj.GetProgress()))
+        filt.Update()
+        return pv.wrap(filt.GetOutput())
+    quadric = vtk.vtkQuadricDecimation()
+    quadric.SetVolumePreservation(True)
+    small = run(quadric)
     if small.n_open_edges > mesh.n_open_edges:
-        small = mesh.decimate_pro(reduction, preserve_topology=True)
+        careful = vtk.vtkDecimatePro()
+        careful.PreserveTopologyOn()
+        small = run(careful)
     return small
+
+def export_worker(parts, base, percent, queue):
+    """Runs in a separate process, so the window never freezes."""
+    try:
+        report = []
+        for k, (name, kind, args) in enumerate(parts):
+            def tell(fraction, text):
+                queue.put(("progress", int(100*(k+fraction)/len(parts)), f"{name}: {text}"))
+            tell(0, "building mesh")
+            mesh = closed_mesh(revolve(*args)) if kind == "body" else tube(*args)
+            before = mesh.n_cells
+            if percent:
+                tell(0.2, "removing triangles")
+                mesh = simplify(mesh, percent/100,
+                                lambda p: tell(0.2 + 0.65*p, "removing triangles"))
+            tell(0.85, "saving file")
+            out = Path(f"{base}_{name.replace(' ', '_')}.stl")
+            mesh.save(out)
+            report.append(f"{out.name}: {before:,} → {mesh.n_cells:,} triangles, "
+                          f"{out.stat().st_size/1e6:.1f} MB")
+        queue.put(("done", 100, "\n".join(report) or "Nothing visible to export."))
+    except Exception as error:
+        queue.put(("error", 0, str(error)))
 
 def textured(verts, repeat):
     """Preview mesh with a duplicated seam, so a texture can wrap around."""
@@ -506,6 +540,8 @@ class App(W.QMainWindow):
             c.toggled.connect(self.timer.start)
         self.add_body()
         self.add_layer()
+        self.settings = QtCore.QSettings("LampDesigner", "LampDesigner")
+        self.load_last()
 
     def page(self, check, editor, fields):
         w = W.QWidget(); v = W.QVBoxLayout(w)
@@ -812,21 +848,52 @@ class App(W.QMainWindow):
             self, "Simplify mesh", "Remove this % of triangles (0 = full detail)", 80, 0, 98)
         if not ok:
             return
-        base, report = Path(f).with_suffix(""), []
-        W.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
-        try:
-            for name, geo, *_ in self.parts(900, 600, 128):
-                mesh = geo if isinstance(geo, pv.PolyData) else closed_mesh(geo)
-                before = mesh.n_cells
-                if percent:
-                    mesh = simplify(mesh, percent/100)
-                out = Path(f"{base}_{name.replace(' ', '_')}.stl")
-                mesh.save(out)
-                report.append(f"{out.name}: {before:,} → {mesh.n_cells:,} triangles, "
-                              f"{out.stat().st_size/1e6:.1f} MB")
-        finally:
-            W.QApplication.restoreOverrideCursor()
-        W.QMessageBox.information(self, "Exported", "\n".join(report) or "Nothing visible to export.")
+        parts = [(B["name"], "body", (B["pts"], self.layers, B["id"],
+                                       self.around(B["id"], 900, 128), 600))
+                 for B in self.bodies if B["visible"]]
+        if self.use_tube.isChecked():
+            parts.append(("tube", "tube", (self.path.pts, self.diam.value(), self.twall.value(),
+                                           self.layers, self.around("tube", 300, 128), 600)))
+        self.run_export(parts, str(Path(f).with_suffix("")), percent)
+
+    def run_export(self, parts, base, percent):
+        context = multiprocessing.get_context("spawn")
+        messages = context.Queue()
+        worker = context.Process(target=export_worker, args=(parts, base, percent, messages),
+                                 daemon=True)
+        bar = W.QProgressDialog("Starting…", "Cancel", 0, 100, self)
+        bar.setWindowTitle("Export STL")
+        bar.setWindowModality(QtCore.Qt.WindowModal)
+        bar.setMinimumDuration(0)
+        bar.setMinimumWidth(360)
+        bar.setAutoClose(False)
+        bar.setAutoReset(False)
+        bar.show()
+        worker.start()
+        kind, text = "cancel", ""
+        while not bar.wasCanceled():
+            W.QApplication.processEvents()
+            alive = worker.is_alive()  # check before reading, to not miss the last message
+            try:
+                kind, value, text = messages.get(timeout=0.05)
+            except queue.Empty:
+                if not alive:
+                    kind, text = "error", "The export process stopped unexpectedly."
+                    break
+                continue
+            if kind != "progress":
+                break
+            bar.setValue(value)
+            bar.setLabelText(text)
+        if bar.wasCanceled():
+            kind = "cancel"
+            worker.terminate()
+        worker.join()
+        bar.close()
+        if kind == "done":
+            W.QMessageBox.information(self, "Exported", text)
+        elif kind == "error":
+            W.QMessageBox.warning(self, "Export failed", text)
 
     def save(self):
         f, _ = W.QFileDialog.getSaveFileName(self, "Save", "lamp.json", "JSON (*.json)")
@@ -836,11 +903,23 @@ class App(W.QMainWindow):
                         layers=[{k: v for k, v in L.items() if not k.startswith("_")} for L in self.layers])
             with open(f, "w") as out:
                 json.dump(data, out, indent=1)
+            self.settings.setValue("last", f)
 
     def open(self):
         f, _ = W.QFileDialog.getOpenFileName(self, "Open", "", "JSON (*.json)")
-        if not f:
-            return
+        if f:
+            self.load(f)
+
+    def load_last(self):
+        last = self.settings.value("last", "")
+        if last and Path(last).is_file():
+            try:
+                self.load(last)
+                self.setWindowTitle(f"Lamp designer - {Path(last).name}")
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                W.QMessageBox.warning(self, "Cannot load last project", f"{last}\n{error}")
+
+    def load(self, f):
         with open(f) as src:
             d = json.load(src)
         if "bodies" not in d:

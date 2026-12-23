@@ -208,21 +208,27 @@ def export_worker(parts, base, percent, queue):
     except Exception as error:
         queue.put(("error", 0, str(error)))
 
+def axis_vectors(angle):
+    """Unit vectors along and across an axis, in the drawing plane (x, z)."""
+    a = np.radians(angle)
+    return np.array([np.sin(a), np.cos(a)]), np.array([np.cos(a), -np.sin(a)])
+
 def place(verts, pose):
-    """Tilt a body about the foot of its own axis, then move it into the lamp."""
-    x, y, z0, tilt_x, tilt_y = pose
-    a, b = np.radians([tilt_x, tilt_y])
-    rx = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
-    ry = np.array([[np.cos(b), 0, np.sin(b)], [0, 1, 0], [-np.sin(b), 0, np.cos(b)]])
-    foot = np.array([0, 0, z0])
-    return (verts - foot) @ (ry @ rx).T + foot + [x, y, 0]
+    """From the body's own axis coordinates into the lamp."""
+    x0, z0, angle = pose
+    d, n = axis_vectors(angle)
+    x, y, z = verts[..., 0], verts[..., 1], verts[..., 2]
+    return np.stack([x0 + n[0]*x + d[0]*z, y, z0 + n[1]*x + d[1]*z], -1)
 
 def body_job(B, layers, nu, nv):
-    """Arguments for revolve (radius measured from the body's axis) and its pose."""
-    ax = B["axis"][0]
-    pts = [[x-ax, z, c] for x, z, c in B["pts"]]
-    pose = (ax, B["ypos"], min(p[1] for p in pts), B["tilt_x"], B["tilt_y"])
-    return (pts, layers, B["id"], nu, nv), pose
+    """Arguments for revolve (measured from the body's axis) and its pose."""
+    d, n = axis_vectors(B["axis"][2])
+    rel = np.array([p[:2] for p in B["pts"]], float) - B["axis"][:2]
+    r, h = rel @ n, rel @ d
+    if r.mean() < 0:  # drawn on the other side of the axis: same solid
+        r = -r
+    pts = [[a, b, p[2]] for a, b, p in zip(r, h, B["pts"])]
+    return (pts, layers, B["id"], nu, nv), tuple(B["axis"])
 
 def textured(verts, repeat, z):
     """Preview mesh with a duplicated seam, so a texture can wrap around."""
@@ -276,6 +282,23 @@ def write_obj(path, parts):
 
 
 # ---------------- user interface ----------------
+def spoiler(layout, title, expanded=True):
+    """Collapsible block; returns the layout to put widgets into."""
+    head = W.QToolButton()
+    head.setText(title); head.setCheckable(True); head.setChecked(expanded)
+    head.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+    head.setArrowType(QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow)
+    box = W.QWidget()
+    inner = W.QVBoxLayout(box); inner.setContentsMargins(0, 0, 0, 0)
+    box.setVisible(expanded)
+    def toggle(on):
+        box.setVisible(on)
+        head.setArrowType(QtCore.Qt.DownArrow if on else QtCore.Qt.RightArrow)
+    head.toggled.connect(toggle)
+    layout.addWidget(head); layout.addWidget(box)
+    return inner
+
+
 class Editor(W.QWidget):
     """Left click: add/drag point. Right click: delete."""
     changed = QtCore.Signal()
@@ -283,10 +306,11 @@ class Editor(W.QWidget):
     def __init__(self, pts, allow_negative):
         super().__init__()
         self.pts, self.neg, self.drag = pts, allow_negative, None
-        self.closed, self.bands, self.ghosts = not allow_negative, [], []
+        self.closed, self.bands, self.overlays = not allow_negative, [], []
+        self.axis_drag = None
         self.move_from, self.move_mode = None, False
         self.setMinimumSize(340, 300)
-        self.history, self.before, self.axis = [], None, [0.0]
+        self.history, self.before, self.axis = [], None, [0.0, 0.0, 0.0]
         self.k, self.cx, self.cz = None, 0, 0
         self.tool, self.pan, self.mouse = None, None, [0, 0]
         self.setMouseTracking(True)
@@ -294,7 +318,7 @@ class Editor(W.QWidget):
     bp = {}  # blueprint shared by both editors: path, pm, s (mm/px), x, z (top left), opacity
 
     def fit(self):
-        p = np.array([q[:2] for q in self.pts] + [[self.axis[0], 0]], float)
+        p = np.array([q[:2] for q in self.pts] + [self.axis[:2]], float)
         lo, hi = p.min(0), p.max(0)
         if self.bp:
             w, h = self.bp["pm"].width()*self.bp["s"], self.bp["pm"].height()*self.bp["s"]
@@ -314,7 +338,7 @@ class Editor(W.QWidget):
 
     def to_mm(self, q):
         x, z = self.raw(q)
-        return [x if self.neg else max(x, self.axis[0]), z]
+        return [x, z]
 
     def wheelEvent(self, e):
         q = e.position()
@@ -354,12 +378,22 @@ class Editor(W.QWidget):
             g.setPen(QtGui.QColor("#a0a8b6"))
             g.drawText(QtCore.QPointF(2, py-2), f"{z:g}")
         g.setPen(QtGui.QPen(QtGui.QColor("#e06060"), 1, QtCore.Qt.DashLine))
-        g.drawLine(self.to_px((self.axis[0], z0)), self.to_px((self.axis[0], z1)))
+        d = axis_vectors(self.axis[2])[0]
+        origin = np.array(self.axis[:2])
+        g.drawLine(self.to_px(origin - 3000*d), self.to_px(origin + 3000*d))
+        if self.closed:  # handles: square moves the axis, diamond rotates it
+            g.setBrush(QtGui.QColor("#e06060"))
+            g.drawRect(QtCore.QRectF(self.to_px(origin) - QtCore.QPointF(6, 6), QtCore.QSizeF(12, 12)))
+            q = self.to_px(origin + d*60/self.k)
+            g.drawPolygon([q + QtCore.QPointF(x, y) for x, y in ((0, -8), (8, 0), (0, 8), (-8, 0))])
+            g.setBrush(QtCore.Qt.NoBrush)
+        for color, dashed, closed, line in self.overlays:
+            g.setPen(QtGui.QPen(QtGui.QColor(color), 1,
+                                QtCore.Qt.DashLine if dashed else QtCore.Qt.SolidLine))
+            draw = g.drawPolygon if closed else g.drawPolyline
+            draw([self.to_px(p) for p in line])
         yellow = QtGui.QPen(QtGui.QColor("#ffcc66"), 2)
         if self.closed:
-            g.setPen(QtGui.QColor("#606a78"))
-            for other in self.ghosts:
-                g.drawPolygon([self.to_px(p) for p in section(other, 200)[0]])
             c, s = section(self.pts, 2000)
             g.setPen(yellow)
             g.drawPolygon([self.to_px(p) for p in c])
@@ -399,7 +433,7 @@ class Editor(W.QWidget):
 
     def undo(self):
         if self.drag is None and self.history:
-            pts, self.axis[0] = self.history.pop()
+            pts, self.axis[:] = self.history.pop()
             self.pts[:] = pts  # in place: the body shares this list
             self.update(); self.changed.emit()
 
@@ -415,7 +449,7 @@ class Editor(W.QWidget):
                 self.blueprint_click(self.raw(q))
             return
         if self.before is None:
-            self.before = ([list(p) for p in self.pts], self.axis[0])
+            self.before = ([list(p) for p in self.pts], list(self.axis))
         q = e.position()
         if self.closed and e.button() == QtCore.Qt.LeftButton and (
                 self.move_mode or e.modifiers() & QtCore.Qt.ControlModifier):
@@ -423,6 +457,13 @@ class Editor(W.QWidget):
             return
         dist = [QtCore.QLineF(q, self.to_px(p)).length() for p in self.pts]
         i = int(np.argmin(dist))
+        if self.closed and e.button() == QtCore.Qt.LeftButton and dist[i] >= 10:
+            origin = np.array(self.axis[:2])
+            tip = origin + axis_vectors(self.axis[2])[0]*60/self.k
+            for mode, spot in (("move", origin), ("turn", tip)):
+                if QtCore.QLineF(q, self.to_px(spot)).length() < 11:
+                    self.axis_drag = mode
+                    return
         if e.button() == QtCore.Qt.RightButton:
             if dist[i] < 10 and len(self.pts) > (3 if self.closed else 2):
                 del self.pts[i]
@@ -462,10 +503,18 @@ class Editor(W.QWidget):
                 self.cx -= d.x()
                 self.cz += d.y()
             return
-        if self.move_from is not None:
+        if self.axis_drag:
+            x, z = self.raw(e.position())
+            if self.axis_drag == "move":
+                self.axis[:2] = [x, z]
+            else:
+                self.axis[2] = float(np.degrees(np.arctan2(x-self.axis[0], z-self.axis[1])))
+            self.update(); self.changed.emit()
+        elif self.move_from is not None:
             now = self.raw(e.position())
             dr = now[0]-self.move_from[0]
             self.axis[0] += dr  # the axis travels with its body
+            self.axis[1] += now[1]-self.move_from[1]
             for p in self.pts:
                 p[0] += dr
                 p[1] += now[1]-self.move_from[1]
@@ -481,8 +530,8 @@ class Editor(W.QWidget):
                 self.tool = None
             self.pan = None
             return
-        self.drag = self.move_from = None
-        if self.before is not None and self.before != (self.pts, self.axis[0]):
+        self.drag = self.move_from = self.axis_drag = None
+        if self.before is not None and self.before != (self.pts, self.axis):
             self.history = self.history[-99:] + [self.before]  # one step per click or drag
         self.before = None
         self.changed.emit()
@@ -529,32 +578,41 @@ class App(W.QMainWindow):
         self.detail.addItems(["Preview: draft", "Preview: normal", "Preview: fine (slower)"])
         self.detail.setCurrentIndex(1)
         self.detail.currentIndexChanged.connect(self.timer.start)
-        v.addWidget(self.detail)
+        opts = spoiler(v, "3D preview options", False)
+        opts.addWidget(self.detail)
         self.live = W.QCheckBox("Update 3D while dragging")
-        v.addWidget(self.live)
-        def buttons(items):
-            row = W.QHBoxLayout(); v.addLayout(row)
+        opts.addWidget(self.live)
+        self.manual = W.QCheckBox("Redraw polygon edits only on Apply")
+        opts.addWidget(self.manual)
+        self.manual.toggled.connect(lambda on: on or self.apply_now())
+        self.apply = W.QPushButton("Apply to 3D")
+        self.apply.setEnabled(False)
+        self.apply.clicked.connect(self.apply_now)
+        v.addWidget(self.apply)
+        def buttons(items, into=v):
+            row = W.QHBoxLayout(); into.addLayout(row)
             for name, fn in items:
                 b = W.QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
+        bp = spoiler(v, "Blueprint and view")
         buttons((("Blueprint…", self.pick_blueprint), ("Calibrate", lambda: self.tool("cal1")),
                  ("Set zero", lambda: self.tool("zero")), ("Move print", lambda: self.tool("move")),
-                 ("Remove print", self.remove_blueprint)))
+                 ("Remove print", self.remove_blueprint)), bp)
         self.opacity = W.QSlider(QtCore.Qt.Horizontal)
         self.opacity.setRange(5, 100); self.opacity.setValue(50)
         self.opacity.valueChanged.connect(self.set_opacity)
-        row = W.QHBoxLayout(); v.addLayout(row)
+        row = W.QHBoxLayout(); bp.addLayout(row)
         row.addWidget(W.QLabel("Blueprint opacity")); row.addWidget(self.opacity)
         self.big = W.QPushButton("Big editor"); self.big.setCheckable(True)
         self.big.toggled.connect(self.set_big)
         row.addWidget(self.big)
-        buttons((("Fit view (both editors)", self.fit_views),))
+        buttons((("Fit view (both editors)", self.fit_views),), bp)
         split = self.split = W.QSplitter()
         split.addWidget(side); split.addWidget(self.view.interactor)
         split.setSizes([400, 800])
         self.setCentralWidget(split)
 
         for e in (self.body, self.path):
-            e.changed.connect(self.timer.start)
+            e.changed.connect(self.edited)
         for s in (self.diam, self.twall):
             s.valueChanged.connect(self.timer.start)
         for c in (self.use_tube,):
@@ -625,36 +683,35 @@ class App(W.QMainWindow):
 
     def body_page(self):
         w = W.QWidget(); v = W.QVBoxLayout(w)
-        self.blist = W.QListWidget(); self.blist.setMaximumHeight(90); v.addWidget(self.blist)
-        def buttons(items):
-            row = W.QHBoxLayout(); v.addLayout(row)
+        self.blist = W.QListWidget(); self.blist.setMaximumHeight(90)
+        def buttons(items, into=v):
+            row = W.QHBoxLayout(); into.addLayout(row)
             for name, fn in items:
                 b = W.QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
+        top = spoiler(v, "Bodies, color and texture")
+        top.addWidget(self.blist)
         buttons((("Add", lambda: self.add_body()), ("Duplicate", self.copy_body),
-                 ("Remove", self.remove_body)))
+                 ("Remove", self.remove_body)), top)
         buttons((("Color", self.pick_color), ("Texture", self.pick_texture),
-                 ("No texture", lambda: self.set_body(texture=""))))
+                 ("No texture", lambda: self.set_body(texture=""))), top)
         self.move = W.QPushButton("Move body tool (drag anywhere)")
         self.move.setCheckable(True)
         self.move.toggled.connect(self.set_move)
         v.addWidget(self.move)
         v.addWidget(self.body, 1)
         v.addWidget(W.QLabel("Shift+click edge: straight/curved. Ctrl+drag: move body."))
-        buttons((("All straight", lambda: self.all_edges(0)), ("All curved", lambda: self.all_edges(1))))
+        low = spoiler(v, "Edges, axis and placement")
+        buttons((("All straight", lambda: self.all_edges(0)), ("All curved", lambda: self.all_edges(1))), low)
         self.visible = W.QCheckBox("Show this body")
         self.repeat = spin(1, 50, 1)
-        form = W.QFormLayout(); v.addLayout(form)
+        form = W.QFormLayout(); low.addLayout(form)
         form.addRow("Texture repeats", self.repeat)
-        self.axis_x = spin(-2000, 2000, 0)
-        form.addRow("Axis X, mm (red line)", self.axis_x)
-        self.axis_x.valueChanged.connect(self.set_axis)
-        self.pose_fields = {}
-        for key, label, limit in (("ypos", "Axis depth Y, mm", 2000),
-                                  ("tilt_x", "Tilt about X, °", 180), ("tilt_y", "Tilt about Y, °", 180)):
-            s = self.pose_fields[key] = spin(-limit, limit, 0)
-            s.valueChanged.connect(lambda value, key=key: self.set_body(**{key: value}))
+        self.axis_fields = []
+        for label, limit in (("Axis X, mm", 5000), ("Axis Z, mm", 5000), ("Axis rotation, °", 180)):
+            s = spin(-limit, limit, 0)
+            s.valueChanged.connect(lambda value, k=len(self.axis_fields): self.set_axis(k, value))
+            self.axis_fields.append(s)
             form.addRow(label, s)
-        form.addRow(self.visible)
         self.visible.toggled.connect(lambda on: self.set_body(visible=on))
         self.repeat.valueChanged.connect(lambda x: self.set_body(repeat=x))
         self.blist.currentRowChanged.connect(self.show_body)
@@ -672,10 +729,12 @@ class App(W.QMainWindow):
         n = self.next_id
         z = 20 + 30*len(self.bodies)
         B = dict(id=n, name=f"Body {n}", color="#e8dcc0", texture="", repeat=1.0, visible=True,
-                 axis=[0.0], ypos=0.0, tilt_x=0.0, tilt_y=0.0,
+                 axis=[0.0, 0.0, 0.0],
                  pts=[[r, h, 0] for r, h in ((60, z), (80, z+40), (77, z+40), (57, z))])
         B.update(data or {})
         B["history"] = []
+        if len(B["axis"]) < 3:  # project from the previous version
+            B["axis"] = [B["axis"][0], 0.0, 0.0]
         self.next_id = max(n, B["id"]) + 1
         self.bodies.append(B)
         self.blist.addItem(B["name"])
@@ -688,7 +747,7 @@ class App(W.QMainWindow):
         if src:
             n = self.next_id
             data = {k: v for k, v in src.items() if k != "history"}
-            data.update(id=n, axis=list(src["axis"]), name=f"Body {n}", pts=[[r, z+20, c] for r, z, c in src["pts"]])
+            data.update(id=n, axis=[src["axis"][0], src["axis"][1]+20, src["axis"][2]], name=f"Body {n}", pts=[[r, z+20, c] for r, z, c in src["pts"]])
             self.add_body(data)
             for L in [L for L in self.layers if L["target"] == src["id"]]:
                 self.add_layer({**{k: v for k, v in L.items() if not k.startswith("_")}, "target": n})
@@ -713,20 +772,17 @@ class App(W.QMainWindow):
         if not B:
             return
         self.body.pts, self.body.history, self.body.axis = B["pts"], B["history"], B["axis"]
-        for key, s in self.pose_fields.items():
-            s.blockSignals(True); s.setValue(B[key]); s.blockSignals(False)
         for x, set_value, key in ((self.visible, self.visible.setChecked, "visible"),
                                   (self.repeat, self.repeat.setValue, "repeat")):
             x.blockSignals(True); set_value(B[key]); x.blockSignals(False)
         self.timer.start()
 
-    def set_axis(self, value):
+    def set_axis(self, index, value):
         B = self.current()
         if B:
-            B["history"].append(([list(p) for p in B["pts"]], B["axis"][0]))
-            B["axis"][0] = min(value, min(p[0] for p in B["pts"]))  # profile stays right of it
-            self.body.update()
-            self.timer.start()
+            B["history"].append(([list(p) for p in B["pts"]], list(B["axis"])))
+            B["axis"][index] = value
+            self.edited()
 
     def set_body(self, **change):
         if self.current():
@@ -745,10 +801,10 @@ class App(W.QMainWindow):
 
     def all_edges(self, value):
         B = self.current()
-        B["history"].append(([list(p) for p in B["pts"]], B["axis"][0]))
+        B["history"].append(([list(p) for p in B["pts"]], list(B["axis"])))
         for p in B["pts"]:
             p[2] = value
-        self.timer.start()
+        self.edited()
 
     def decor_page(self):
         w = W.QWidget(); v = W.QVBoxLayout(w)
@@ -847,25 +903,65 @@ class App(W.QMainWindow):
         return out
 
     def quality(self):
-        dragging = any(e.drag is not None or e.move_from is not None
+        dragging = any(e.drag is not None or e.move_from is not None or e.axis_drag
                        for e in (self.body, self.path))
         levels = ((240, 150, 32), (480, 300, 80), (720, 500, 128))  # around, along, per tile
         return levels[0 if dragging else self.detail.currentIndex()]
 
     def waiting_for_release(self):
         return not self.live.isChecked() and any(
-            e.drag is not None or e.move_from is not None for e in (self.body, self.path))
+            e.drag is not None or e.move_from is not None or e.axis_drag for e in (self.body, self.path))
+
+    def outlines(self, B):
+        """Front view of a body where it sits in the lamp: both halves."""
+        args, pose = body_job(B, [], 0, 0)
+        c = section(args[0], 200)[0]
+        return [place(np.c_[side*c[:, 0], 0*c[:, 0], c[:, 1]], pose)[:, [0, 2]] for side in (1, -1)]
+
+    def sync_editors(self):
+        B = self.current()
+        if not B:
+            return
+        for s, value in zip(self.axis_fields, B["axis"]):
+            s.blockSignals(True); s.setValue(value); s.blockSignals(False)
+        body, path = [], []
+        for o in self.bodies:
+            if not o["visible"]:
+                continue
+            shapes = self.outlines(o)
+            path += [("#8a93a3", False, True, s) for s in shapes]
+            d = axis_vectors(o["axis"][2])[0]
+            path.append(("#a05050", True, False, [np.array(o["axis"][:2]) + k*d for k in (-20, 120)]))
+            if o is not B:
+                body += [("#707886", False, True, s) for s in shapes]
+            else:  # both halves of the current solid
+                body += [("#a05050", True, True, s) for s in shapes]
+        if self.use_tube.isChecked():
+            c = spline(self.path.pts, 200)
+            n = normals(c)*self.diam.value()/2
+            body += [("#b89050", False, False, c+n), ("#b89050", False, False, c-n)]
+        self.body.overlays, self.path.overlays = body, path
+        self.body.bands = [(L["start"], L["end"]) for L in self.layers if L["target"] == B["id"]]
+        for e in self.editors():
+            e.update()
+
+    def edited(self):
+        """A polygon or path changed in an editor."""
+        self.sync_editors()
+        if self.manual.isChecked():
+            self.apply.setEnabled(True)
+        else:
+            self.timer.start()
+
+    def apply_now(self):
+        self.timer.stop()
+        self.rebuild()
 
     def rebuild(self):
+        self.sync_editors()
         if self.waiting_for_release():
             return  # releasing the mouse triggers another rebuild
         B = self.current()
-        self.axis_x.blockSignals(True)
-        self.axis_x.setValue(B["axis"][0])
-        self.axis_x.blockSignals(False)
-        self.body.ghosts = [o["pts"] for o in self.bodies if o is not B and o["visible"]]
-        self.body.bands = [(L["start"], L["end"]) for L in self.layers if L["target"] == B["id"]]
-        self.body.update()
         names = set()
         for name, geo, color, tex, repeat, height in self.parts(*self.quality()):
             options = dict(color=color)
@@ -881,6 +977,7 @@ class App(W.QMainWindow):
         for name in self.shown - names:
             self.view.remove_actor(name)
         self.shown = names
+        self.apply.setEnabled(False)
         if self.first:
             self.view.reset_camera(); self.view.view_isometric(); self.first = False
 

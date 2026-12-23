@@ -190,7 +190,10 @@ def export_worker(parts, base, percent, queue):
             def tell(fraction, text):
                 queue.put(("progress", int(100*(k+fraction)/len(parts)), f"{name}: {text}"))
             tell(0, "building mesh")
-            mesh = closed_mesh(revolve(*args)) if kind == "body" else tube(*args)
+            if kind == "body":
+                mesh = closed_mesh(place(revolve(*args[0]), args[1]))
+            else:
+                mesh = tube(*args)
             before = mesh.n_cells
             if percent:
                 tell(0.2, "removing triangles")
@@ -205,7 +208,23 @@ def export_worker(parts, base, percent, queue):
     except Exception as error:
         queue.put(("error", 0, str(error)))
 
-def textured(verts, repeat):
+def place(verts, pose):
+    """Tilt a body about the foot of its own axis, then move it into the lamp."""
+    x, y, z0, tilt_x, tilt_y = pose
+    a, b = np.radians([tilt_x, tilt_y])
+    rx = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+    ry = np.array([[np.cos(b), 0, np.sin(b)], [0, 1, 0], [-np.sin(b), 0, np.cos(b)]])
+    foot = np.array([0, 0, z0])
+    return (verts - foot) @ (ry @ rx).T + foot + [x, y, 0]
+
+def body_job(B, layers, nu, nv):
+    """Arguments for revolve (radius measured from the body's axis) and its pose."""
+    ax = B["axis"][0]
+    pts = [[x-ax, z, c] for x, z, c in B["pts"]]
+    pose = (ax, B["ypos"], min(p[1] for p in pts), B["tilt_x"], B["tilt_y"])
+    return (pts, layers, B["id"], nu, nv), pose
+
+def textured(verts, repeat, z):
     """Preview mesh with a duplicated seam, so a texture can wrap around."""
     V = np.pad(verts, ((0, 1), (0, 1), (0, 0)), mode="wrap")
     ni, nj = V.shape[:2]
@@ -214,7 +233,7 @@ def textured(verts, repeat):
     tri = np.vstack([np.stack([a, b, c], -1).reshape(-1, 3),
                      np.stack([a, c, d], -1).reshape(-1, 3)])
     mesh = pv.PolyData(V.reshape(-1, 3), np.c_[np.full(len(tri), 3), tri].ravel())
-    z = V[..., 2]
+    z = np.pad(z, ((0, 1), (0, 1)), mode="wrap")
     u = np.tile(np.linspace(0, repeat, nj), (ni, 1))
     mesh.active_texture_coordinates = np.c_[u.ravel(), ((z-z.min())/(np.ptp(z)+1e-9)).ravel()]
     return mesh
@@ -225,7 +244,7 @@ def write_obj(path, parts):
     nv = nt = 0
     with open(base, "w") as obj, open(base.with_suffix(".mtl"), "w") as mtl:
         obj.write(f"mtllib {base.with_suffix('.mtl').name}\n")
-        for k, (name, geo, color, tex, repeat) in enumerate(parts):
+        for k, (name, geo, color, tex, repeat, height) in enumerate(parts):
             rgb = QtGui.QColor("white" if tex else color).getRgbF()[:3]
             mtl.write(f"newmtl m{k}\nKd {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f}\n")
             if tex:  # copy next to the OBJ so the pair can be moved together
@@ -243,10 +262,10 @@ def write_obj(path, parts):
             ni, nj = geo.shape[:2]
             for p in geo.reshape(-1, 3):
                 obj.write("v %.4f %.4f %.4f\n" % tuple(p))
-            z0, dz = geo[..., 2].min(), np.ptp(geo[..., 2]) + 1e-9
+            z0, dz = height.min(), np.ptp(height) + 1e-9
             for i in range(ni+1):
                 for j in range(nj+1):
-                    obj.write(f"vt {j/nj*repeat:.4f} {(geo[i % ni, j % nj, 2]-z0)/dz:.4f}\n")
+                    obj.write(f"vt {j/nj*repeat:.4f} {(height[i % ni, j % nj]-z0)/dz:.4f}\n")
             for i in range(ni):
                 for j in range(nj):
                     q = ((i, j), (i, j+1), (i+1, j+1), (i+1, j))
@@ -267,7 +286,7 @@ class Editor(W.QWidget):
         self.closed, self.bands, self.ghosts = not allow_negative, [], []
         self.move_from, self.move_mode = None, False
         self.setMinimumSize(340, 300)
-        self.history, self.before = [], None
+        self.history, self.before, self.axis = [], None, [0.0]
         self.k, self.cx, self.cz = None, 0, 0
         self.tool, self.pan, self.mouse = None, None, [0, 0]
         self.setMouseTracking(True)
@@ -275,7 +294,7 @@ class Editor(W.QWidget):
     bp = {}  # blueprint shared by both editors: path, pm, s (mm/px), x, z (top left), opacity
 
     def fit(self):
-        p = np.array([q[:2] for q in self.pts] + [[0, 0]], float)
+        p = np.array([q[:2] for q in self.pts] + [[self.axis[0], 0]], float)
         lo, hi = p.min(0), p.max(0)
         if self.bp:
             w, h = self.bp["pm"].width()*self.bp["s"], self.bp["pm"].height()*self.bp["s"]
@@ -295,7 +314,7 @@ class Editor(W.QWidget):
 
     def to_mm(self, q):
         x, z = self.raw(q)
-        return [x if self.neg else max(x, 0), z]
+        return [x if self.neg else max(x, self.axis[0]), z]
 
     def wheelEvent(self, e):
         q = e.position()
@@ -335,7 +354,7 @@ class Editor(W.QWidget):
             g.setPen(QtGui.QColor("#a0a8b6"))
             g.drawText(QtCore.QPointF(2, py-2), f"{z:g}")
         g.setPen(QtGui.QPen(QtGui.QColor("#e06060"), 1, QtCore.Qt.DashLine))
-        g.drawLine(self.to_px((0, z0)), self.to_px((0, z1)))
+        g.drawLine(self.to_px((self.axis[0], z0)), self.to_px((self.axis[0], z1)))
         yellow = QtGui.QPen(QtGui.QColor("#ffcc66"), 2)
         if self.closed:
             g.setPen(QtGui.QColor("#606a78"))
@@ -380,7 +399,8 @@ class Editor(W.QWidget):
 
     def undo(self):
         if self.drag is None and self.history:
-            self.pts[:] = self.history.pop()  # in place: bodies share this list
+            pts, self.axis[0] = self.history.pop()
+            self.pts[:] = pts  # in place: the body shares this list
             self.update(); self.changed.emit()
 
     def mousePressEvent(self, e):
@@ -395,11 +415,11 @@ class Editor(W.QWidget):
                 self.blueprint_click(self.raw(q))
             return
         if self.before is None:
-            self.before = [list(p) for p in self.pts]
+            self.before = ([list(p) for p in self.pts], self.axis[0])
         q = e.position()
         if self.closed and e.button() == QtCore.Qt.LeftButton and (
                 self.move_mode or e.modifiers() & QtCore.Qt.ControlModifier):
-            self.move_from = self.to_mm(q)
+            self.move_from = self.raw(q)
             return
         dist = [QtCore.QLineF(q, self.to_px(p)).length() for p in self.pts]
         i = int(np.argmin(dist))
@@ -443,8 +463,9 @@ class Editor(W.QWidget):
                 self.cz += d.y()
             return
         if self.move_from is not None:
-            now = self.to_mm(e.position())
-            dr = max(now[0]-self.move_from[0], -min(p[0] for p in self.pts))
+            now = self.raw(e.position())
+            dr = now[0]-self.move_from[0]
+            self.axis[0] += dr  # the axis travels with its body
             for p in self.pts:
                 p[0] += dr
                 p[1] += now[1]-self.move_from[1]
@@ -461,7 +482,7 @@ class Editor(W.QWidget):
             self.pan = None
             return
         self.drag = self.move_from = None
-        if self.before is not None and self.before != self.pts:
+        if self.before is not None and self.before != (self.pts, self.axis[0]):
             self.history = self.history[-99:] + [self.before]  # one step per click or drag
         self.before = None
         self.changed.emit()
@@ -624,6 +645,15 @@ class App(W.QMainWindow):
         self.repeat = spin(1, 50, 1)
         form = W.QFormLayout(); v.addLayout(form)
         form.addRow("Texture repeats", self.repeat)
+        self.axis_x = spin(-2000, 2000, 0)
+        form.addRow("Axis X, mm (red line)", self.axis_x)
+        self.axis_x.valueChanged.connect(self.set_axis)
+        self.pose_fields = {}
+        for key, label, limit in (("ypos", "Axis depth Y, mm", 2000),
+                                  ("tilt_x", "Tilt about X, °", 180), ("tilt_y", "Tilt about Y, °", 180)):
+            s = self.pose_fields[key] = spin(-limit, limit, 0)
+            s.valueChanged.connect(lambda value, key=key: self.set_body(**{key: value}))
+            form.addRow(label, s)
         form.addRow(self.visible)
         self.visible.toggled.connect(lambda on: self.set_body(visible=on))
         self.repeat.valueChanged.connect(lambda x: self.set_body(repeat=x))
@@ -642,6 +672,7 @@ class App(W.QMainWindow):
         n = self.next_id
         z = 20 + 30*len(self.bodies)
         B = dict(id=n, name=f"Body {n}", color="#e8dcc0", texture="", repeat=1.0, visible=True,
+                 axis=[0.0], ypos=0.0, tilt_x=0.0, tilt_y=0.0,
                  pts=[[r, h, 0] for r, h in ((60, z), (80, z+40), (77, z+40), (57, z))])
         B.update(data or {})
         B["history"] = []
@@ -657,7 +688,7 @@ class App(W.QMainWindow):
         if src:
             n = self.next_id
             data = {k: v for k, v in src.items() if k != "history"}
-            data.update(id=n, name=f"Body {n}", pts=[[r, z+20, c] for r, z, c in src["pts"]])
+            data.update(id=n, axis=list(src["axis"]), name=f"Body {n}", pts=[[r, z+20, c] for r, z, c in src["pts"]])
             self.add_body(data)
             for L in [L for L in self.layers if L["target"] == src["id"]]:
                 self.add_layer({**{k: v for k, v in L.items() if not k.startswith("_")}, "target": n})
@@ -681,11 +712,21 @@ class App(W.QMainWindow):
         B = self.current()
         if not B:
             return
-        self.body.pts, self.body.history = B["pts"], B["history"]
+        self.body.pts, self.body.history, self.body.axis = B["pts"], B["history"], B["axis"]
+        for key, s in self.pose_fields.items():
+            s.blockSignals(True); s.setValue(B[key]); s.blockSignals(False)
         for x, set_value, key in ((self.visible, self.visible.setChecked, "visible"),
                                   (self.repeat, self.repeat.setValue, "repeat")):
             x.blockSignals(True); set_value(B[key]); x.blockSignals(False)
         self.timer.start()
+
+    def set_axis(self, value):
+        B = self.current()
+        if B:
+            B["history"].append(([list(p) for p in B["pts"]], B["axis"][0]))
+            B["axis"][0] = min(value, min(p[0] for p in B["pts"]))  # profile stays right of it
+            self.body.update()
+            self.timer.start()
 
     def set_body(self, **change):
         if self.current():
@@ -704,7 +745,7 @@ class App(W.QMainWindow):
 
     def all_edges(self, value):
         B = self.current()
-        B["history"].append([list(p) for p in B["pts"]])
+        B["history"].append(([list(p) for p in B["pts"]], B["axis"][0]))
         for p in B["pts"]:
             p[2] = value
         self.timer.start()
@@ -793,12 +834,16 @@ class App(W.QMainWindow):
 
     def parts(self, nu, nv, per_tile):
         """(name, geometry, color, texture, repeat) for everything visible."""
-        out = [(B["name"], revolve(B["pts"], self.layers, B["id"],
-                                   self.around(B["id"], nu, per_tile), nv),
-                B["color"], B["texture"], B["repeat"]) for B in self.bodies if B["visible"]]
+        out = []
+        for B in self.bodies:
+            if B["visible"]:
+                args, pose = body_job(B, self.layers, self.around(B["id"], nu, per_tile), nv)
+                verts = revolve(*args)
+                out.append((B["name"], place(verts, pose), B["color"], B["texture"],
+                            B["repeat"], verts[..., 2]))
         if self.use_tube.isChecked():
             out.append(("tube", tube(self.path.pts, self.diam.value(), self.twall.value(),
-                                     self.layers, self.around("tube", nu//3, per_tile), nv), "#b89050", "", 1))
+                                     self.layers, self.around("tube", nu//3, per_tile), nv), "#b89050", "", 1, None))
         return out
 
     def quality(self):
@@ -815,16 +860,19 @@ class App(W.QMainWindow):
         if self.waiting_for_release():
             return  # releasing the mouse triggers another rebuild
         B = self.current()
+        self.axis_x.blockSignals(True)
+        self.axis_x.setValue(B["axis"][0])
+        self.axis_x.blockSignals(False)
         self.body.ghosts = [o["pts"] for o in self.bodies if o is not B and o["visible"]]
         self.body.bands = [(L["start"], L["end"]) for L in self.layers if L["target"] == B["id"]]
         self.body.update()
         names = set()
-        for name, geo, color, tex, repeat in self.parts(*self.quality()):
+        for name, geo, color, tex, repeat, height in self.parts(*self.quality()):
             options = dict(color=color)
             if tex and Path(tex).exists():
                 texture = pv.read_texture(tex)
                 texture.repeat = True
-                geo, options = textured(geo, repeat), dict(texture=texture)
+                geo, options = textured(geo, repeat, height), dict(texture=texture)
             elif not isinstance(geo, pv.PolyData):
                 geo = closed_mesh(geo)
             self.view.add_mesh(geo, name=name, smooth_shading=True, split_sharp_edges=True, feature_angle=60,
@@ -848,8 +896,7 @@ class App(W.QMainWindow):
             self, "Simplify mesh", "Remove this % of triangles (0 = full detail)", 80, 0, 98)
         if not ok:
             return
-        parts = [(B["name"], "body", (B["pts"], self.layers, B["id"],
-                                       self.around(B["id"], 900, 128), 600))
+        parts = [(B["name"], "body", body_job(B, self.layers, self.around(B["id"], 900, 128), 600))
                  for B in self.bodies if B["visible"]]
         if self.use_tube.isChecked():
             parts.append(("tube", "tube", (self.path.pts, self.diam.value(), self.twall.value(),

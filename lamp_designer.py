@@ -614,7 +614,8 @@ class App(W.QMainWindow):
         self.timer = QtCore.QTimer(singleShot=True, interval=150)
         self.timer.timeout.connect(self.rebuild)
 
-        self.bodies, self.next_id, self.shown = [], 1, set()
+        self.bodies, self.next_id, self.shown = [], 1, {}
+        self.cache, self.file, self.saved = {}, "", ""
         self.body = Editor([[0, 0, 0], [10, 0, 0], [10, 10, 0]], False)
         self.path = Editor([[0, 195], [0, 240], [50, 260], [110, 235]], True)
         self.use_tube = W.QCheckBox("Show tube")
@@ -632,9 +633,6 @@ class App(W.QMainWindow):
                                and (self.body, self.path)[tabs.currentIndex()].undo())
 
         side = W.QWidget(); v = W.QVBoxLayout(side); v.addWidget(tabs)
-        row = W.QHBoxLayout(); v.addLayout(row)
-        for name, fn in (("Open", self.open), ("Save", self.save), ("Export", self.export)):
-            b = W.QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
         self.view = QtInteractor(self)
         self.view.enable_anti_aliasing()
         self.detail = W.QComboBox()
@@ -651,7 +649,20 @@ class App(W.QMainWindow):
         self.apply = W.QPushButton("Apply to 3D")
         self.apply.setEnabled(False)
         self.apply.clicked.connect(self.apply_now)
-        v.addWidget(self.apply)
+        self.apply.setStyleSheet("QPushButton:enabled {background: #c0392b; color: white; padding: 4px 12px;}")
+        self.shape_only = W.QCheckBox("Shape only (no decorations, fast)")
+        self.shape_only.toggled.connect(self.timer.start)
+        bar = self.addToolBar("File")
+        bar.setMovable(False)
+        for text, fn, key in (("Load", self.open, "Ctrl+O"), ("Save", self.save, "Ctrl+S"),
+                              ("Save as…", self.save_as, "Ctrl+Shift+S"), ("Export", self.export, "Ctrl+E")):
+            action = bar.addAction(text)
+            action.setShortcut(QtGui.QKeySequence(key))
+            action.triggered.connect(lambda _=False, fn=fn: fn())
+        bar.addSeparator()
+        bar.addWidget(self.apply)
+        bar.addSeparator()
+        bar.addWidget(self.shape_only)
         def buttons(items, into=v):
             row = W.QHBoxLayout(); into.addLayout(row)
             for name, fn in items:
@@ -687,7 +698,11 @@ class App(W.QMainWindow):
         self.add_body()
         self.add_layer()
         self.settings = QtCore.QSettings("LampDesigner", "LampDesigner")
+        self.mark_saved()
         self.load_last()
+        self.watch = QtCore.QTimer(self, interval=500)
+        self.watch.timeout.connect(self.show_title)
+        self.watch.start()
 
     def page(self, check, editor, fields):
         w = W.QWidget(); v = W.QVBoxLayout(w)
@@ -769,7 +784,6 @@ class App(W.QMainWindow):
         v.addWidget(W.QLabel("Shift+click edge: straight/curved. Ctrl+drag: move body."))
         low = spoiler(v, "Edges, axis and placement")
         buttons((("All straight", lambda: self.all_edges(0)), ("All curved", lambda: self.all_edges(1))), low)
-        self.visible = W.QCheckBox("Show this body")
         self.repeat = spin(1, 50, 1)
         form = W.QFormLayout(); low.addLayout(form)
         form.addRow("Texture repeats", self.repeat)
@@ -779,7 +793,7 @@ class App(W.QMainWindow):
             s.valueChanged.connect(lambda value, k=len(self.axis_fields): self.set_axis(k, value))
             self.axis_fields.append(s)
             form.addRow(label, s)
-        self.visible.toggled.connect(lambda on: self.set_body(visible=on))
+        self.blist.itemChanged.connect(self.toggle_body)
         self.repeat.valueChanged.connect(lambda x: self.set_body(repeat=x))
         self.blist.currentRowChanged.connect(self.show_body)
         return w
@@ -804,7 +818,10 @@ class App(W.QMainWindow):
             B["axis"] = [B["axis"][0], 0.0, 0.0]
         self.next_id = max(n, B["id"]) + 1
         self.bodies.append(B)
-        self.blist.addItem(B["name"])
+        item = W.QListWidgetItem(B["name"])
+        item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+        item.setCheckState(QtCore.Qt.Checked if B["visible"] else QtCore.Qt.Unchecked)
+        self.blist.addItem(item)
         self.target.addItem(B["name"], B["id"])
         self.blist.setCurrentRow(len(self.bodies)-1)
         self.timer.start()
@@ -839,9 +856,9 @@ class App(W.QMainWindow):
         if not B:
             return
         self.body.pts, self.body.history, self.body.axis = B["pts"], B["history"], B["axis"]
-        for x, set_value, key in ((self.visible, self.visible.setChecked, "visible"),
-                                  (self.repeat, self.repeat.setValue, "repeat")):
-            x.blockSignals(True); set_value(B[key]); x.blockSignals(False)
+        self.repeat.blockSignals(True)
+        self.repeat.setValue(B["repeat"])
+        self.repeat.blockSignals(False)
         self.timer.start()
 
     def set_axis(self, index, value):
@@ -850,6 +867,11 @@ class App(W.QMainWindow):
             B["history"].append(([list(p) for p in B["pts"]], list(B["axis"])))
             B["axis"][index] = value
             self.edited()
+
+    def toggle_body(self, item):
+        """Checkbox in the body list: show or hide that body."""
+        self.bodies[self.blist.row(item)]["visible"] = item.checkState() == QtCore.Qt.Checked
+        self.timer.start()
 
     def set_body(self, **change):
         if self.current():
@@ -955,18 +977,34 @@ class App(W.QMainWindow):
         count = max([L["count"] for L in self.layers if L["target"] == target], default=0)
         return int(min(max(base, count*per_tile), 1800))
 
-    def parts(self, nu, nv, per_tile):
-        """(name, geometry, color, texture, repeat) for everything visible."""
+    def parts(self, nu, nv, per_tile, decorate=True, cache=False):
+        """(name, geometry, color, texture, repeat, height) for everything visible."""
+        def build(name, target, inputs, make):
+            layers = [L for L in self.layers if decorate and L["target"] == target]
+            if not cache:
+                return make(layers)
+            key = json.dumps([inputs, [({k: v for k, v in L.items() if not k.startswith("_")},
+                                        id(L["_img"])) for L in layers]])
+            if self.cache.get(name, (None,))[0] != key:  # only what changed is recalculated
+                self.cache[name] = key, make(layers)
+            return self.cache[name][1]
+
         out = []
         for B in self.bodies:
             if B["visible"]:
-                args, pose = body_job(B, self.layers, self.around(B["id"], nu, per_tile), nv)
-                verts = revolve(*args)
-                out.append((B["name"], place(verts, pose), B["color"], B["texture"],
-                            B["repeat"], verts[..., 2]))
+                cols = self.around(B["id"], nu, per_tile)
+                def make(layers, B=B, cols=cols):
+                    args, pose = body_job(B, layers, cols, nv)
+                    verts = revolve(*args)
+                    return place(verts, pose), verts[..., 2]
+                geo, height = build(B["name"], B["id"], [B["pts"], B["axis"], cols, nv], make)
+                out.append((B["name"], geo, B["color"], B["texture"], B["repeat"], height))
         if self.use_tube.isChecked():
-            out.append(("tube", tube(self.path.pts, self.diam.value(), self.twall.value(),
-                                     self.layers, self.around("tube", nu//3, per_tile), nv), "#b89050", "", 1, None))
+            cols = self.around("tube", nu//3, per_tile)
+            d, w = self.diam.value(), self.twall.value()
+            mesh = build("tube", "tube", [self.path.pts, d, w, cols, nv],
+                         lambda layers: tube(self.path.pts, d, w, layers, cols, nv))
+            out.append(("tube", mesh, "#b89050", "", 1, None))
         return out
 
     def quality(self):
@@ -1029,8 +1067,13 @@ class App(W.QMainWindow):
         if self.waiting_for_release():
             return  # releasing the mouse triggers another rebuild
         B = self.current()
-        names = set()
-        for name, geo, color, tex, repeat, height in self.parts(*self.quality()):
+        shape = self.shape_only.isChecked()
+        quality = (96, 100, 0) if shape else self.quality()
+        shown = {}
+        for name, geo, color, tex, repeat, height in self.parts(*quality, decorate=not shape, cache=True):
+            shown[name] = (self.cache[name][0], color, tex, repeat)
+            if self.shown.get(name) == shown[name]:
+                continue  # unchanged: keep the model already on screen
             options = dict(color=color)
             if tex and Path(tex).exists():
                 texture = pv.read_texture(tex)
@@ -1038,12 +1081,11 @@ class App(W.QMainWindow):
                 geo, options = textured(geo, repeat, height), dict(texture=texture)
             elif not isinstance(geo, pv.PolyData):
                 geo = closed_mesh(geo)
-            self.view.add_mesh(geo, name=name, smooth_shading=True, split_sharp_edges=True, feature_angle=60,
-                               reset_camera=False, **options)
-            names.add(name)
-        for name in self.shown - names:
+            self.view.add_mesh(geo, name=name, smooth_shading=True, split_sharp_edges=True,
+                               feature_angle=60, reset_camera=False, **options)
+        for name in set(self.shown) - set(shown):
             self.view.remove_actor(name)
-        self.shown = names
+        self.shown = shown
         self.apply.setEnabled(False)
         if self.first:
             self.view.reset_camera(); self.view.view_isometric(); self.first = False
@@ -1106,29 +1148,84 @@ class App(W.QMainWindow):
         elif kind == "error":
             W.QMessageBox.warning(self, "Export failed", text)
 
+    def project_data(self):
+        return dict(
+            blueprint={k: v for k, v in Editor.bp.items() if k != "pm"},
+            bodies=[{k: v for k, v in B.items() if k != "history"} for B in self.bodies],
+            path=self.path.pts, diam=self.diam.value(), twall=self.twall.value(),
+            layers=[{k: v for k, v in L.items() if not k.startswith("_")} for L in self.layers])
+
+    def mark_saved(self):
+        self.saved = json.dumps(self.project_data())
+        self.show_title()
+
+    def changed(self):
+        return json.dumps(self.project_data()) != self.saved
+
+    def show_title(self):
+        name = Path(self.file).name if self.file else "untitled"
+        self.setWindowTitle(f"Lamp designer - {name}{' *' if self.changed() else ''}")
+
     def save(self):
-        f, _ = W.QFileDialog.getSaveFileName(self, "Save", "lamp.json", "JSON (*.json)")
-        if f:
-            data = dict(blueprint={k: v for k, v in Editor.bp.items() if k != "pm"}, bodies=[{k: v for k, v in B.items() if k != "history"}
-                                for B in self.bodies], path=self.path.pts, diam=self.diam.value(), twall=self.twall.value(),
-                        layers=[{k: v for k, v in L.items() if not k.startswith("_")} for L in self.layers])
-            with open(f, "w") as out:
-                json.dump(data, out, indent=1)
-            self.settings.setValue("last", f)
+        """Returns True if the project was written."""
+        if not self.file:
+            return self.save_as()
+        try:
+            with open(self.file, "w") as out:
+                json.dump(self.project_data(), out, indent=1)
+        except OSError as error:
+            W.QMessageBox.warning(self, "Save failed", str(error))
+            return False
+        self.settings.setValue("last", self.file)
+        self.mark_saved()
+        return True
+
+    def save_as(self):
+        f, _ = W.QFileDialog.getSaveFileName(self, "Save", self.file or "lamp.json", "JSON (*.json)")
+        if not f:
+            return False
+        previous, self.file = self.file, f
+        if self.save():
+            return True
+        self.file = previous
+        return False
+
+    def may_discard(self):
+        """Ask before unsaved changes are lost."""
+        if not self.changed():
+            return True
+        box = W.QMessageBox
+        answer = box.question(self, "Unsaved changes", "Save changes to the lamp?",
+                              box.Save | box.Discard | box.Cancel, box.Save)
+        if answer == box.Save:
+            return self.save()
+        return answer == box.Discard
+
+    def closeEvent(self, event):
+        if self.may_discard():
+            event.accept()
+        else:
+            event.ignore()
 
     def open(self):
-        f, _ = W.QFileDialog.getOpenFileName(self, "Open", "", "JSON (*.json)")
+        if not self.may_discard():
+            return
+        f, _ = W.QFileDialog.getOpenFileName(self, "Load", "", "JSON (*.json)")
         if f:
-            self.load(f)
+            self.load_project(f)
+
+    def load_project(self, f):
+        try:
+            if self.load(f):
+                self.file = f
+                self.mark_saved()
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            W.QMessageBox.warning(self, "Cannot load project", f"{f}\n{error}")
 
     def load_last(self):
         last = self.settings.value("last", "")
         if last and Path(last).is_file():
-            try:
-                self.load(last)
-                self.setWindowTitle(f"Lamp designer - {Path(last).name}")
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                W.QMessageBox.warning(self, "Cannot load last project", f"{last}\n{error}")
+            self.load_project(last)
 
     def load(self, f):
         with open(f) as src:
@@ -1152,6 +1249,7 @@ class App(W.QMainWindow):
             self.opacity.setValue(round(d["blueprint"]["opacity"]*100))
             self.load_blueprint(d["blueprint"])
         self.fit_views()
+        return True
 
 
 if __name__ == "__main__":

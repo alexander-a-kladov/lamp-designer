@@ -309,11 +309,13 @@ class Editor(W.QWidget):
         self.closed, self.bands, self.overlays = not allow_negative, [], []
         self.axis_drag = None
         self.move_from, self.move_mode = None, False
-        self.setMinimumSize(340, 300)
+        self.setMinimumSize(300, 240)
         self.history, self.before, self.axis = [], None, [0.0, 0.0, 0.0]
         self.k, self.cx, self.cz = None, 0, 0
         self.tool, self.pan, self.mouse = None, None, [0, 0]
         self.setMouseTracking(True)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.marked = []
 
     bp = {}  # blueprint shared by both editors: path, pm, s (mm/px), x, z (top left), opacity
 
@@ -407,6 +409,11 @@ class Editor(W.QWidget):
             g.drawPolyline([self.to_px(p) for p in spline(self.pts, 1000)])
         for p in self.pts:
             g.drawEllipse(self.to_px(p), 5, 5)
+        if self.marked:  # what the menu is about to delete
+            g.setPen(QtGui.QPen(QtGui.QColor("white"), 3))
+            g.drawPolyline([self.to_px(p) for p in self.marked])
+            for p in self.marked:
+                g.drawEllipse(self.to_px(p), 7, 7)
         g.setPen(QtGui.QColor("white"))
         hint = {"cal1": "Click the first end of a known length", "cal2": "Click the second end",
                 "zero": "Click the point that is x=0 (lamp axis), z=0 (base)",
@@ -437,7 +444,68 @@ class Editor(W.QWidget):
             self.pts[:] = pts  # in place: the body shares this list
             self.update(); self.changed.emit()
 
+    def hit(self, q):
+        """('point'|'line', index) under the screen position q, or None."""
+        px = [self.to_px(p) for p in self.pts]
+        dist = [QtCore.QLineF(q, p).length() for p in px]
+        if min(dist) < 10:
+            return "point", int(np.argmin(dist))
+        best, found = 25, None
+        for k in range(len(px) if self.closed else len(px)-1):
+            a, b = px[k], px[(k+1) % len(px)]
+            ab, aq = b-a, q-a
+            u = QtCore.QPointF.dotProduct(aq, ab) / max(QtCore.QPointF.dotProduct(ab, ab), 1e-9)
+            d = QtCore.QLineF(q, a + ab*min(max(u, 0), 1)).length()
+            if d < best:
+                best, found = d, ("line", k)
+        return found
+
+    def delete(self, target):
+        n = len(self.pts)
+        if target is None or n <= (3 if self.closed else 2):
+            return
+        self.history.append(([list(p) for p in self.pts], list(self.axis)))
+        kind, i = target
+        if kind == "line":  # shrink the line to its midpoint
+            j = (i+1) % n
+            a, b = self.pts[i], self.pts[j]
+            a[:] = [(a[0]+b[0])/2, (a[1]+b[1])/2, *b[2:]]
+            i = j
+        del self.pts[i]
+        self.update(); self.changed.emit()
+
+    def context_menu(self, q, where):
+        target = self.hit(q)
+        if target is None:
+            return
+        kind, i = target
+        ends = [i] if kind == "point" else [i, (i+1) % len(self.pts)]
+        self.marked = [self.pts[k][:2] for k in ends]
+        self.update()
+        menu = W.QMenu(self)
+        action = menu.addAction(f"Delete {kind}")
+        action.setEnabled(len(self.pts) > (3 if self.closed else 2))
+        chosen = menu.exec(where)
+        self.marked = []
+        if chosen == action:
+            self.delete(target)
+        self.update()
+
+    def enterEvent(self, _):
+        self.setFocus()  # so the Delete key acts on what is under the cursor
+
+    def keyPressEvent(self, e):
+        if e.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
+            if self.drag is None:
+                self.delete(self.hit(self.mapFromGlobal(QtCore.QPointF(QtGui.QCursor.pos()))))
+        else:
+            super().keyPressEvent(e)
+
     def mousePressEvent(self, e):
+        if e.button() == QtCore.Qt.RightButton:
+            if not self.tool:
+                self.context_menu(e.position(), e.globalPosition().toPoint())
+            return
         q, left = e.position(), e.button() == QtCore.Qt.LeftButton
         if e.button() == QtCore.Qt.MiddleButton or (left and e.modifiers() & QtCore.Qt.AltModifier):
             self.pan = q
@@ -464,11 +532,6 @@ class Editor(W.QWidget):
                 if QtCore.QLineF(q, self.to_px(spot)).length() < 11:
                     self.axis_drag = mode
                     return
-        if e.button() == QtCore.Qt.RightButton:
-            if dist[i] < 10 and len(self.pts) > (3 if self.closed else 2):
-                del self.pts[i]
-                self.update(); self.changed.emit()
-            return
         if dist[i] >= 10:
             m = np.array(self.to_mm(q))
             def detour(k):  # insert where it lengthens the path least
@@ -607,7 +670,11 @@ class App(W.QMainWindow):
         row.addWidget(self.big)
         buttons((("Fit view (both editors)", self.fit_views),), bp)
         split = self.split = W.QSplitter()
-        split.addWidget(side); split.addWidget(self.view.interactor)
+        scroll = W.QScrollArea()  # keeps the window's minimum height small
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(side)
+        scroll.setMinimumWidth(380)
+        split.addWidget(scroll); split.addWidget(self.view.interactor)
         split.setSizes([400, 800])
         self.setCentralWidget(split)
 
@@ -1089,5 +1156,5 @@ class App(W.QMainWindow):
 
 if __name__ == "__main__":
     qt = W.QApplication(sys.argv)
-    win = App(); win.resize(1200, 750); win.show()
+    win = App(); win.resize(1100, 650); win.showMaximized()
     sys.exit(qt.exec())

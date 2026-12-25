@@ -406,9 +406,87 @@ class Editor(W.QWidget):
         self.tool, self.pan, self.mouse = None, None, [0, 0]
         self.setMouseTracking(True)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
-        self.marked = []
+        self.marked, self.guides = [], []
 
     bp = {}  # blueprint shared by both editors: path, pm, s (mm/px), x, z (top left), opacity
+
+    show_sizes, lamp = True, None  # lamp: (low, high) corner of everything visible
+
+    def snap(self, m):
+        """Hold the nearest neighbouring edge horizontal or vertical; the point
+        stays free to slide along it. A second edge catches only when close."""
+        i, n, found = self.drag, len(self.pts), []
+        for j in (i-1, i+1):
+            if self.closed or 0 <= j < n:
+                q = self.pts[j % n]
+                found += [(abs(m[k]-q[k]), k, q[k]) for k in (0, 1)]
+        if self.closed and self.axis[2] == 0 and abs(m[0]-self.axis[0])*self.k < 10:
+            found.append((abs(m[0]-self.axis[0]), 0, self.axis[0]))  # gravity to the axis
+        out, self.guides = list(m), []
+        for off, k, value in sorted(found):
+            taken = [g[0] for g in self.guides]
+            if k not in taken and (not taken or off*self.k < 8):
+                out[k] = value
+                self.guides.append((k, value))
+        return out
+
+    def label(self, g, where, text):
+        box = QtCore.QRectF(g.fontMetrics().boundingRect(text)).adjusted(-3, -1, 3, 1)
+        box.moveCenter(where)
+        g.fillRect(box, QtGui.QColor(20, 22, 28, 215))
+        g.drawText(box, QtCore.Qt.AlignCenter, text)
+
+    def dimension(self, g, a, b, shift, color, name=""):
+        """Dimension line between two points in mm, moved aside by 'shift' pixels."""
+        p, q = self.to_px(a), self.to_px(b)
+        length = float(np.hypot(b[0]-a[0], b[1]-a[1]))
+        line = QtCore.QLineF(p, q)
+        if line.length() < 2:
+            return
+        side = QtCore.QPointF(-line.dy(), line.dx())/line.length()
+        off = side*shift
+        g.setPen(QtGui.QPen(QtGui.QColor(color), 1))
+        g.drawLine(p, p+off*1.15)
+        g.drawLine(q, q+off*1.15)
+        g.drawLine(p+off, q+off)
+        for end in (p+off, q+off):
+            g.drawLine(end - side*4, end + side*4)
+        self.label(g, (p+q)/2 + off, f"{name}{length:.1f}")
+
+    def draw_sizes(self, g):
+        if self.lamp:  # whole lamp, front view
+            (x0, z0), (x1, z1) = self.lamp
+            self.dimension(g, (x0, z0), (x1, z0), 40, "#8fd18f", "lamp W ")
+            self.dimension(g, (x0, z0), (x0, z1), 40, "#8fd18f", "lamp H ")
+        if self.closed:  # selected body, measured along and across its axis
+            d, n = axis_vectors(self.axis[2])
+            origin = np.array(self.axis[:2])
+            rel = section(self.pts, 400)[0] - origin
+            r, h = rel @ n, rel @ d
+            R = np.abs(r).max()
+            side = 1 if r.mean() >= 0 else -1
+            at = lambda u, v: origin + n*u + d*v
+            self.dimension(g, at(-R, h.min()), at(R, h.min()), 18, "#ff9f9f", "Ø ")
+            self.dimension(g, at(side*R, h.max()), at(side*R, h.min()), 18*side, "#ff9f9f", "H ")
+        else:  # selected tube path
+            c = spline(self.pts, 400)
+            total = np.linalg.norm(np.diff(c, axis=0), axis=1).sum()
+            (x0, z0), (x1, z1) = c.min(0), c.max(0)
+            self.dimension(g, (x0, z1), (x1, z1), -18, "#ff9f9f")
+            self.dimension(g, (x1, z1), (x1, z0), -18, "#ff9f9f")
+            g.setPen(QtGui.QColor("#ff9f9f"))
+            self.label(g, self.to_px(c[-1]) + QtCore.QPointF(0, 18), f"path length {total:.1f}")
+        # edges at the point being dragged, or under the cursor
+        target = ("point", self.drag) if self.drag is not None else self.hit(self.to_px(self.mouse))
+        if target:
+            kind, i = target
+            n = len(self.pts)
+            g.setPen(QtGui.QColor("white"))
+            for k in ([i-1, i] if kind == "point" else [i]):
+                if self.closed or 0 <= k < n-1:
+                    a, b = self.pts[k % n], self.pts[(k+1) % n]
+                    mid = (self.to_px(a) + self.to_px(b))/2
+                    self.label(g, mid, f"{np.hypot(b[0]-a[0], b[1]-a[1]):.1f}")
 
     def fit(self):
         p = np.array([q[:2] for q in self.pts] + [self.axis[:2]], float)
@@ -417,7 +495,7 @@ class Editor(W.QWidget):
             w, h = self.bp["pm"].width()*self.bp["s"], self.bp["pm"].height()*self.bp["s"]
             lo = np.minimum(lo, [self.bp["x"], self.bp["z"]-h])
             hi = np.maximum(hi, [self.bp["x"]+w, self.bp["z"]])
-        size = np.maximum(hi-lo, 20)*1.15
+        size = np.maximum(hi-lo, 20)*1.35
         self.k = min(self.width()/size[0], self.height()/size[1])
         self.cx, self.cz = (lo+hi)/2
         self.update()
@@ -505,6 +583,12 @@ class Editor(W.QWidget):
             g.drawPolyline([self.to_px(p) for p in self.marked])
             for p in self.marked:
                 g.drawEllipse(self.to_px(p), 7, 7)
+        g.setPen(QtGui.QPen(QtGui.QColor("#50ffa0"), 1, QtCore.Qt.DashLine))
+        for k, v in self.guides:
+            a, b = ((v, z0), (v, z1)) if k == 0 else ((x0, v), (x1, v))
+            g.drawLine(self.to_px(a), self.to_px(b))
+        if self.show_sizes:
+            self.draw_sizes(g)
         g.setPen(QtGui.QColor("white"))
         hint = {"cal1": "Click the first end of a known length", "cal2": "Click the second end",
                 "zero": "Click the point that is x=0 (lamp axis), z=0 (base)",
@@ -662,7 +746,10 @@ class Editor(W.QWidget):
             if self.axis_drag == "move":
                 self.axis[:2] = [x, z]
             else:
-                self.axis[2] = float(np.degrees(np.arctan2(x-self.axis[0], z-self.axis[1])))
+                angle = float(np.degrees(np.arctan2(x-self.axis[0], z-self.axis[1])))
+                if e.modifiers() & QtCore.Qt.ShiftModifier:
+                    angle = 15.0*round(angle/15)
+                self.axis[2] = angle
             self.update(); self.changed.emit()
         elif self.move_from is not None:
             now = self.raw(e.position())
@@ -675,7 +762,11 @@ class Editor(W.QWidget):
             self.move_from = now
             self.update(); self.changed.emit()
         elif self.drag is not None:
-            self.pts[self.drag][:2] = self.to_mm(e.position())
+            m = self.to_mm(e.position())
+            self.guides = []
+            if e.modifiers() & QtCore.Qt.ShiftModifier:
+                m = self.snap(m)
+            self.pts[self.drag][:2] = m
             self.update(); self.changed.emit()
 
     def mouseReleaseEvent(self, _):
@@ -685,6 +776,7 @@ class Editor(W.QWidget):
             self.pan = None
             return
         self.drag = self.move_from = self.axis_drag = None
+        self.guides = []
         if self.before is not None and self.before != (self.pts, self.axis):
             self.history = self.history[-99:] + [self.before]  # one step per click or drag
         self.before = None
@@ -767,6 +859,10 @@ class App(W.QMainWindow):
         self.big.toggled.connect(self.set_big)
         row.addWidget(self.big)
         buttons((("Fit view (both editors)", self.fit_views),), bp)
+        sizes = W.QCheckBox("Show sizes (mm)")
+        sizes.setChecked(True)
+        sizes.toggled.connect(self.set_sizes)
+        bp.addWidget(sizes)
         split = self.split = W.QSplitter()
         scroll = W.QScrollArea()  # keeps the window's minimum height small
         scroll.setWidgetResizable(True)
@@ -903,6 +999,11 @@ class App(W.QMainWindow):
 
     def tube_spec(self, T):
         return {k: T[k] for k in TUBE_SHAPE_KEYS}
+
+    def set_sizes(self, on):
+        Editor.show_sizes = on
+        for e in self.editors():
+            e.update()
 
     def set_big(self, on):
         w = self.split.width()
@@ -1264,6 +1365,15 @@ class App(W.QMainWindow):
             body += [(T["color"], False, False, s) for s in sides]
             path += [(T["color"], T is self.current_tube(), False, s) for s in sides]
         self.body.overlays, self.path.overlays = body, path
+        shapes = [s for o in self.bodies if o["visible"] for s in self.outlines(o)]
+        for T in self.tubes:
+            if T["visible"]:
+                c = spline(T["pts"], 200)
+                n, across = normals(c), ring2d(T, 0, 96)[:, 0]
+                shapes += [c + n*across.max(), c + n*across.min()]
+        everything = np.vstack(shapes) if shapes else None
+        self.body.lamp = self.path.lamp = (
+            None if everything is None else (everything.min(0), everything.max(0)))
         self.body.bands = [(L["start"], L["end"]) for L in self.layers if L["target"] == B["id"]]
         for e in self.editors():
             e.update()

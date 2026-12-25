@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Lamp designer.  pip install numpy pillow PySide6 pyvista pyvistaqt"""
+"""Lamp designer.  pip install numpy pillow PySide6 pyvista pyvistaqt manifold3d"""
 import json, multiprocessing, queue, shutil, sys
 from pathlib import Path
 import numpy as np
 from PIL import Image
 import pyvista as pv
 import vtk
+import manifold3d
 from pyvistaqt import QtInteractor
 from PySide6 import QtCore, QtGui, QtWidgets as W
 
@@ -152,18 +153,96 @@ def revolve(pts, layers, target, nu, nv):
     return np.stack([r*np.cos(th), r*np.sin(th), z], -1)
 
 
-def tube(pts, diameter, wall, layers, nu, nv):
-    c, th = spline(pts, nv), np.linspace(0, 2*np.pi, nu, endpoint=False)
-    n = normals(c)
-    P = np.c_[c[:, 0], 0*c[:, 0], c[:, 1]]
-    N = np.c_[n[:, 0], 0*n[:, 0], n[:, 1]]
-    ring = N[:, None, :]*np.cos(th)[None, :, None] + np.array([0, 1, 0])*np.sin(th)[None, :, None]
-    wall = min(wall, diameter/2 - 0.2)
-    h = np.maximum(heights(layers, "tube", np.linspace(0, 1, nv), th), -0.7*wall)
-    outer = P[:, None, :] + ring*(diameter/2 + h)[:, :, None]
-    inner = P[:, None, :] + ring*(diameter/2 - wall)
-    return closed_mesh(np.vstack([outer, inner[::-1]]))
+TUBE_SHAPE_KEYS = ("id", "pts", "shape", "diam", "wall", "stem_w", "stem_l", "rot")
 
+def ring2d(T, offset, k):
+    """Tube cross-section, counter-clockwise, grown by offset (negative: shrunk).
+    First coordinate lies across the path in the drawing plane, second is depth."""
+    R = T["diam"]/2 + offset
+    if T["shape"] == "keyhole":  # round head plus a narrower straight-sided stem
+        half = np.clip(min(T["stem_w"], 0.95*T["diam"])/2 + offset, 0.1, 0.97*R)
+        bottom = T["diam"]/2 + T["stem_l"] + offset
+        xj = np.sqrt(R*R - half*half)
+        side = max(4, k//8)
+        a = np.linspace(np.arcsin(half/R), 2*np.pi - np.arcsin(half/R), k - 3*side, endpoint=False)
+        line = lambda p, q: np.linspace(p, q, side, endpoint=False)
+        p = np.vstack([np.c_[R*np.cos(a), R*np.sin(a)],
+                       line((xj, -half), (bottom, -half)),
+                       line((bottom, -half), (bottom, half)),
+                       line((bottom, half), (xj, half))])
+    else:
+        a = np.linspace(0, 2*np.pi, k, endpoint=False)
+        p = R*np.c_[np.cos(a), np.sin(a)]
+    r = np.radians(T["rot"])
+    return p @ np.array([[np.cos(r), np.sin(r)], [-np.sin(r), np.cos(r)]])
+
+def sweep(pts, ring, n):
+    """Carry 2D points (k, 2), or one set per station (n, k, 2), along the path."""
+    c = spline(pts, n)
+    nm = normals(c)
+    P = np.c_[c[:, 0], 0*c[:, 0], c[:, 1]]
+    N = np.c_[nm[:, 0], 0*nm[:, 0], nm[:, 1]]
+    ring = np.broadcast_to(ring, (n,) + ring.shape[-2:])
+    return P[:, None, :] + N[:, None, :]*ring[..., :1] + np.array([0, 1, 0])*ring[..., 1:]
+
+def tube(T, layers, nu, nv):
+    """Hollow tube: (vertex grid, position along the path per vertex)."""
+    wall = min(T["wall"], T["diam"]/2 - 0.2)
+    if T["shape"] == "keyhole":
+        wall = min(wall, min(T["stem_w"], 0.95*T["diam"])/2 - 0.1)
+    outer, inner = ring2d(T, 0, nu), ring2d(T, -wall, nu)
+    edge = np.roll(outer, -1, 0) - np.roll(outer, 1, 0)
+    out = np.c_[edge[:, 1], -edge[:, 0]] / (np.linalg.norm(edge, axis=1)[:, None] + 1e-12)
+    step = np.linalg.norm(np.roll(outer, -1, 0) - outer, axis=1)
+    theta = 2*np.pi*np.r_[0, np.cumsum(step)[:-1]]/step.sum()
+    s = np.linspace(0, 1, nv)
+    h = np.maximum(heights(layers, T["id"], s, theta), -0.7*wall)
+    verts = np.vstack([sweep(T["pts"], outer + out*h[:, :, None], nv),
+                       sweep(T["pts"], inner, nv)[::-1]])
+    return verts, np.tile(np.r_[s, s[::-1]][:, None], (1, nu))
+
+
+def rod(T, gap, n=200, sides=96):
+    """Solid bar with closed ends, same section as the tube: the cutting tool."""
+    rings = sweep(T["pts"], ring2d(T, gap, sides), n)
+    c = spline(T["pts"], n)
+    v = np.vstack([rings.reshape(-1, 3), rings[0].mean(0), rings[-1].mean(0)])
+    idx = np.arange(n*sides).reshape(n, sides)
+    a, b = idx[:-1], np.roll(idx[:-1], -1, 1)
+    d, e = idx[1:], np.roll(idx[1:], -1, 1)
+    start = np.c_[np.full(sides, n*sides), np.roll(idx[0], -1), idx[0]]
+    end = np.c_[np.full(sides, n*sides+1), idx[-1], np.roll(idx[-1], -1)]
+    tri = np.vstack([np.stack([a, b, e], -1).reshape(-1, 3),
+                     np.stack([a, e, d], -1).reshape(-1, 3), start, end])
+    p0, p1, p2 = (v[tri[:, k]] for k in range(3))
+    if np.einsum("ij,ij->i", p0, np.cross(p1, p2)).sum() < 0:
+        tri = tri[:, ::-1]
+    return v, tri
+
+def drill(mesh, cutters):
+    """Body minus one rod per (tube, clearance)."""
+    def solid(v, tri):
+        return manifold3d.Manifold(manifold3d.Mesh(
+            vert_properties=np.asarray(v, np.float32), tri_verts=np.asarray(tri, np.uint32)))
+    result = solid(mesh.points, mesh.faces.reshape(-1, 4)[:, 1:])
+    for T, gap in cutters:
+        result = result - solid(*rod(T, gap))
+    out = result.to_mesh()
+    v, tri = np.array(out.vert_properties[:, :3], float), np.array(out.tri_verts)
+    return pv.PolyData(v, np.c_[np.full(len(tri), 3), tri].ravel())
+
+def corner_uv(mesh, pose, repeat):
+    """Texture coordinates per triangle corner, wrapped around the body's axis."""
+    x0, z0, angle = pose
+    d, n = axis_vectors(angle)
+    p = mesh.points
+    rel = p[:, [0, 2]] - [x0, z0]
+    tri = mesh.faces.reshape(-1, 4)[:, 1:]
+    u = (np.arctan2(p[:, 1], rel @ n) / (2*np.pi) % 1)[tri]
+    u[(np.ptp(u, axis=1) > 0.5)[:, None] & (u < 0.5)] += 1  # triangles on the seam
+    h = rel @ d
+    v = ((h - h.min()) / (np.ptp(h) + 1e-9))[tri]
+    return np.stack([u*repeat, v], -1).reshape(-1, 2)
 
 def simplify(mesh, reduction, tell):
     """Fewer triangles, mostly in flat areas. Falls back if it would open holes."""
@@ -192,8 +271,11 @@ def export_worker(parts, base, percent, queue):
             tell(0, "building mesh")
             if kind == "body":
                 mesh = closed_mesh(place(revolve(*args[0]), args[1]))
+                if args[2]:
+                    tell(0.1, "cutting the hole")
+                    mesh = drill(mesh, args[2])
             else:
-                mesh = tube(*args)
+                mesh = closed_mesh(tube(*args)[0])
             before = mesh.n_cells
             if percent:
                 tell(0.2, "removing triangles")
@@ -261,8 +343,17 @@ def write_obj(path, parts):
             if isinstance(geo, pv.PolyData):
                 for p in geo.points:
                     obj.write("v %.4f %.4f %.4f\n" % tuple(p))
-                for tri in geo.faces.reshape(-1, 4)[:, 1:] + nv + 1:
-                    obj.write("f %d %d %d\n" % tuple(tri))
+                uv = geo.field_data["corner_uv"] if "corner_uv" in geo.field_data else None
+                if uv is not None:
+                    for q in uv:
+                        obj.write("vt %.4f %.4f\n" % tuple(q))
+                for k3, tri in enumerate(geo.faces.reshape(-1, 4)[:, 1:] + nv + 1):
+                    if uv is None:
+                        obj.write("f %d %d %d\n" % tuple(tri))
+                    else:
+                        obj.write("f " + " ".join(f"{i}/{nt+3*k3+c+1}" for c, i in enumerate(tri)) + "\n")
+                if uv is not None:
+                    nt += len(uv)
                 nv += geo.n_points
                 continue
             ni, nj = geo.shape[:2]
@@ -617,15 +708,11 @@ class App(W.QMainWindow):
         self.bodies, self.next_id, self.shown = [], 1, {}
         self.cache, self.file, self.saved = {}, "", ""
         self.body = Editor([[0, 0, 0], [10, 0, 0], [10, 10, 0]], False)
-        self.path = Editor([[0, 195], [0, 240], [50, 260], [110, 235]], True)
-        self.use_tube = W.QCheckBox("Show tube")
-        self.use_tube.setChecked(True)
-        self.diam, self.twall = spin(2, 80, 14), spin(0.4, 20, 2, 0.2)
-
+        self.path = Editor([[0, 0], [1, 0]], True)
+        self.tubes, self.next_tube = [], 1
         tabs = W.QTabWidget()
         tabs.addTab(self.body_page(), "Bodies")
-        tabs.addTab(self.page(self.use_tube, self.path,
-                              [("Diameter, mm", self.diam), ("Wall, mm", self.twall)]), "Tube")
+        tabs.addTab(self.tube_page(), "Tubes")
         tabs.addTab(self.decor_page(), "Decoration")
 
         undo = QtGui.QShortcut(QtGui.QKeySequence.Undo, self)
@@ -691,11 +778,8 @@ class App(W.QMainWindow):
 
         for e in (self.body, self.path):
             e.changed.connect(self.edited)
-        for s in (self.diam, self.twall):
-            s.valueChanged.connect(self.timer.start)
-        for c in (self.use_tube,):
-            c.toggled.connect(self.timer.start)
         self.add_body()
+        self.add_tube()
         self.add_layer()
         self.settings = QtCore.QSettings("LampDesigner", "LampDesigner")
         self.mark_saved()
@@ -704,13 +788,121 @@ class App(W.QMainWindow):
         self.watch.timeout.connect(self.show_title)
         self.watch.start()
 
-    def page(self, check, editor, fields):
+    def tube_page(self):
         w = W.QWidget(); v = W.QVBoxLayout(w)
-        v.addWidget(check); v.addWidget(editor, 1)
-        form = W.QFormLayout(); v.addLayout(form)
-        for label, s in fields:
+        top = spoiler(v, "Tubes, color and texture")
+        self.tlist = W.QListWidget(); self.tlist.setMaximumHeight(90); top.addWidget(self.tlist)
+        for items in ((("Add", lambda: self.add_tube()), ("Duplicate", self.copy_tube),
+                       ("Remove", self.remove_tube)),
+                      (("Color", self.tube_color), ("Texture", self.tube_texture),
+                       ("No texture", lambda: self.set_tube(texture="")))):
+            row = W.QHBoxLayout(); top.addLayout(row)
+            for name, fn in items:
+                b = W.QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
+        v.addWidget(self.path, 1)
+        low = spoiler(v, "Shape and size")
+        form = W.QFormLayout(); low.addLayout(form)
+        self.shape = W.QComboBox()
+        self.shape.addItem("Round", "round"); self.shape.addItem("Keyhole", "keyhole")
+        self.shape.currentIndexChanged.connect(
+            lambda _: self.set_tube(shape=self.shape.currentData()))
+        form.addRow("Cross-section", self.shape)
+        self.tube_fields = {}
+        for key, label, lo, hi in (("diam", "Diameter, mm", 2, 80), ("wall", "Wall, mm", 0.4, 20),
+                                   ("stem_w", "Keyhole stem width, mm", 1, 70),
+                                   ("stem_l", "Keyhole stem length, mm", 1, 100),
+                                   ("rot", "Section rotation, °", -180, 180),
+                                   ("repeat", "Texture repeats", 1, 50)):
+            s = self.tube_fields[key] = spin(lo, hi, lo)
+            s.valueChanged.connect(lambda x, key=key: self.set_tube(**{key: x}))
             form.addRow(label, s)
+        self.tlist.currentRowChanged.connect(self.show_tube)
+        self.tlist.itemChanged.connect(self.toggle_tube)
         return w
+
+    def current_tube(self):
+        i = self.tlist.currentRow()
+        return self.tubes[i] if 0 <= i < len(self.tubes) else None
+
+    def add_tube(self, data=None):
+        n = self.next_tube
+        x = 30*len(self.tubes)
+        T = dict(id=f"T{n}", name=f"Tube {n}", color="#b89050", texture="", repeat=1.0,
+                 visible=True, shape="round", diam=14.0, wall=2.0, stem_w=7.0, stem_l=8.0, rot=0.0,
+                 pts=[[x, 195], [x, 240], [x+50, 260], [x+110, 235]])
+        T.update(data or {})
+        T["history"] = []
+        self.next_tube = max(n, int(T["id"][1:])) + 1
+        self.tubes.append(T)
+        item = W.QListWidgetItem(T["name"])
+        item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+        item.setCheckState(QtCore.Qt.Checked if T["visible"] else QtCore.Qt.Unchecked)
+        self.tlist.addItem(item)
+        self.target.addItem(T["name"], T["id"])
+        self.tlist.setCurrentRow(len(self.tubes)-1)
+        self.timer.start()
+
+    def copy_tube(self):
+        src = self.current_tube()
+        if src:
+            n = self.next_tube
+            data = {k: v for k, v in src.items() if k != "history"}
+            data.update(id=f"T{n}", name=f"Tube {n}", pts=[[x+30, z] for x, z in src["pts"]])
+            self.add_tube(data)
+            for L in [L for L in self.layers if L["target"] == src["id"]]:
+                self.add_layer({**{k: v for k, v in L.items() if not k.startswith("_")},
+                                "target": data["id"]})
+
+    def remove_tube(self):
+        i = self.tlist.currentRow()
+        if i < 0 or len(self.tubes) == 1:
+            return
+        gone = self.tubes.pop(i)["id"]
+        self.target.removeItem(self.target.findData(gone))
+        for k in reversed(range(len(self.layers))):
+            if self.layers[k]["target"] == gone:
+                del self.layers[k]
+                self.list.takeItem(k)
+        self.tlist.takeItem(i)
+        self.show_tube()
+        self.show_layer(self.list.currentRow())
+        self.timer.start()
+
+    def show_tube(self, *_):
+        T = self.current_tube()
+        if not T:
+            return
+        self.path.pts, self.path.history = T["pts"], T["history"]
+        self.shape.blockSignals(True)
+        self.shape.setCurrentIndex(self.shape.findData(T["shape"]))
+        self.shape.blockSignals(False)
+        for key, s in self.tube_fields.items():
+            s.blockSignals(True); s.setValue(T[key]); s.blockSignals(False)
+            if key.startswith("stem"):
+                s.setEnabled(T["shape"] == "keyhole")
+        self.timer.start()
+
+    def set_tube(self, **change):
+        if self.current_tube():
+            self.current_tube().update(change)
+            self.show_tube()
+
+    def toggle_tube(self, item):
+        self.tubes[self.tlist.row(item)]["visible"] = item.checkState() == QtCore.Qt.Checked
+        self.timer.start()
+
+    def tube_color(self):
+        c = W.QColorDialog.getColor(QtGui.QColor(self.current_tube()["color"]), self)
+        if c.isValid():
+            self.set_tube(color=c.name(), texture="")
+
+    def tube_texture(self):
+        f, _ = W.QFileDialog.getOpenFileName(self, "Texture", "", "Images (*.png *.jpg *.jpeg *.bmp)")
+        if f:
+            self.set_tube(texture=f)
+
+    def tube_spec(self, T):
+        return {k: T[k] for k in TUBE_SHAPE_KEYS}
 
     def set_big(self, on):
         w = self.split.width()
@@ -782,6 +974,13 @@ class App(W.QMainWindow):
         v.addWidget(self.move)
         v.addWidget(self.body, 1)
         v.addWidget(W.QLabel("Shift+click edge: straight/curved. Ctrl+drag: move body."))
+        self.hole = W.QCheckBox("Holes for tubes")
+        self.gap = spin(0, 5, 0.3, 0.1)
+        row = W.QHBoxLayout(); top.addLayout(row)
+        for widget in (self.hole, W.QLabel("Clearance, mm"), self.gap):
+            row.addWidget(widget)
+        self.hole.toggled.connect(lambda on: self.set_body(hole=on))
+        self.gap.valueChanged.connect(lambda x: self.set_body(gap=x))
         low = spoiler(v, "Edges, axis and placement")
         buttons((("All straight", lambda: self.all_edges(0)), ("All curved", lambda: self.all_edges(1))), low)
         self.repeat = spin(1, 50, 1)
@@ -810,7 +1009,7 @@ class App(W.QMainWindow):
         n = self.next_id
         z = 20 + 30*len(self.bodies)
         B = dict(id=n, name=f"Body {n}", color="#e8dcc0", texture="", repeat=1.0, visible=True,
-                 axis=[0.0, 0.0, 0.0],
+                 axis=[0.0, 0.0, 0.0], hole=False, gap=0.3,
                  pts=[[r, h, 0] for r, h in ((60, z), (80, z+40), (77, z+40), (57, z))])
         B.update(data or {})
         B["history"] = []
@@ -856,9 +1055,10 @@ class App(W.QMainWindow):
         if not B:
             return
         self.body.pts, self.body.history, self.body.axis = B["pts"], B["history"], B["axis"]
-        self.repeat.blockSignals(True)
-        self.repeat.setValue(B["repeat"])
-        self.repeat.blockSignals(False)
+        for widget, setter, key in ((self.repeat, self.repeat.setValue, "repeat"),
+                                    (self.hole, self.hole.setChecked, "hole"),
+                                    (self.gap, self.gap.setValue, "gap")):
+            widget.blockSignals(True); setter(B[key]); widget.blockSignals(False)
         self.timer.start()
 
     def set_axis(self, index, value):
@@ -903,7 +1103,7 @@ class App(W.QMainWindow):
                          ("Load image", self.pick_image)):
             b = W.QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
         form = W.QFormLayout(); v.addLayout(form)
-        self.target = W.QComboBox(); self.target.addItem("Tube", "tube")
+        self.target = W.QComboBox()
         self.invert = W.QCheckBox()
         form.addRow("Apply to", self.target)
         self.fields = {}
@@ -934,6 +1134,8 @@ class App(W.QMainWindow):
         except OSError:
             W.QMessageBox.warning(self, "Image not found", L["image"])
             L["_img"] = default_image()
+        if L["target"] == "tube":  # project from an earlier version
+            L["target"] = self.tubes[0]["id"]
         self.layers.append(L)
         self.list.addItem(L["image"] or "built-in flower")
         self.list.setCurrentRow(len(self.layers)-1)
@@ -993,19 +1195,31 @@ class App(W.QMainWindow):
         for B in self.bodies:
             if B["visible"]:
                 cols = self.around(B["id"], nu, per_tile)
-                def make(layers, B=B, cols=cols):
+                hole = self.hole_job(B)
+                def make(layers, B=B, cols=cols, hole=hole):
                     args, pose = body_job(B, layers, cols, nv)
                     verts = revolve(*args)
-                    return place(verts, pose), verts[..., 2]
-                geo, height = build(B["name"], B["id"], [B["pts"], B["axis"], cols, nv], make)
+                    if not hole:
+                        return place(verts, pose), verts[..., 2]
+                    mesh = drill(closed_mesh(place(verts, pose)), hole)
+                    mesh.field_data["corner_uv"] = corner_uv(mesh, pose, B["repeat"])
+                    return mesh, None
+                geo, height = build(B["name"], B["id"], [B["pts"], B["axis"], cols, nv, hole,
+                                    B["repeat"] if hole else 0], make)
                 out.append((B["name"], geo, B["color"], B["texture"], B["repeat"], height))
-        if self.use_tube.isChecked():
-            cols = self.around("tube", nu//3, per_tile)
-            d, w = self.diam.value(), self.twall.value()
-            mesh = build("tube", "tube", [self.path.pts, d, w, cols, nv],
-                         lambda layers: tube(self.path.pts, d, w, layers, cols, nv))
-            out.append(("tube", mesh, "#b89050", "", 1, None))
+        for T in self.tubes:
+            if T["visible"]:
+                cols = max(self.around(T["id"], nu//3, per_tile), 96)
+                spec = self.tube_spec(T)
+                verts, along = build(T["name"], T["id"], [spec, cols, nv],
+                                     lambda layers, spec=spec, cols=cols: tube(spec, layers, cols, nv))
+                out.append((T["name"], verts, T["color"], T["texture"], T["repeat"], along))
         return out
+
+    def hole_job(self, B):
+        if not B["hole"]:
+            return None
+        return [(self.tube_spec(T), B["gap"]) for T in self.tubes]
 
     def quality(self):
         dragging = any(e.drag is not None or e.move_from is not None or e.axis_drag
@@ -1041,10 +1255,14 @@ class App(W.QMainWindow):
                 body += [("#707886", False, True, s) for s in shapes]
             else:  # both halves of the current solid
                 body += [("#a05050", True, True, s) for s in shapes]
-        if self.use_tube.isChecked():
-            c = spline(self.path.pts, 200)
-            n = normals(c)*self.diam.value()/2
-            body += [("#b89050", False, False, c+n), ("#b89050", False, False, c-n)]
+        for T in self.tubes:
+            if not T["visible"]:
+                continue
+            c = spline(T["pts"], 200)
+            n, across = normals(c), ring2d(T, 0, 96)[:, 0]
+            sides = [c + n*across.max(), c + n*across.min()]
+            body += [(T["color"], False, False, s) for s in sides]
+            path += [(T["color"], T is self.current_tube(), False, s) for s in sides]
         self.body.overlays, self.path.overlays = body, path
         self.body.bands = [(L["start"], L["end"]) for L in self.layers if L["target"] == B["id"]]
         for e in self.editors():
@@ -1078,7 +1296,15 @@ class App(W.QMainWindow):
             if tex and Path(tex).exists():
                 texture = pv.read_texture(tex)
                 texture.repeat = True
-                geo, options = textured(geo, repeat, height), dict(texture=texture)
+                options = dict(texture=texture)
+                if height is None:  # body with a hole: separate corners carry the texture
+                    tri = geo.faces.reshape(-1, 4)[:, 1:].ravel()
+                    soup = pv.PolyData(geo.points[tri], np.c_[np.full(len(tri)//3, 3),
+                                       np.arange(len(tri)).reshape(-1, 3)].ravel())
+                    soup.active_texture_coordinates = np.asarray(geo.field_data["corner_uv"])
+                    geo = soup
+                else:
+                    geo = textured(geo, repeat, height)
             elif not isinstance(geo, pv.PolyData):
                 geo = closed_mesh(geo)
             self.view.add_mesh(geo, name=name, smooth_shading=True, split_sharp_edges=True,
@@ -1102,11 +1328,12 @@ class App(W.QMainWindow):
             self, "Simplify mesh", "Remove this % of triangles (0 = full detail)", 80, 0, 98)
         if not ok:
             return
-        parts = [(B["name"], "body", body_job(B, self.layers, self.around(B["id"], 900, 128), 600))
+        parts = [(B["name"], "body",
+                  (*body_job(B, self.layers, self.around(B["id"], 900, 128), 600), self.hole_job(B)))
                  for B in self.bodies if B["visible"]]
-        if self.use_tube.isChecked():
-            parts.append(("tube", "tube", (self.path.pts, self.diam.value(), self.twall.value(),
-                                           self.layers, self.around("tube", 300, 128), 600)))
+        parts += [(T["name"], "tube", (self.tube_spec(T), self.layers,
+                                       max(self.around(T["id"], 300, 128), 96), 600))
+                  for T in self.tubes if T["visible"]]
         self.run_export(parts, str(Path(f).with_suffix("")), percent)
 
     def run_export(self, parts, base, percent):
@@ -1152,7 +1379,7 @@ class App(W.QMainWindow):
         return dict(
             blueprint={k: v for k, v in Editor.bp.items() if k != "pm"},
             bodies=[{k: v for k, v in B.items() if k != "history"} for B in self.bodies],
-            path=self.path.pts, diam=self.diam.value(), twall=self.twall.value(),
+            tubes=[{k: v for k, v in T.items() if k != "history"} for T in self.tubes],
             layers=[{k: v for k, v in L.items() if not k.startswith("_")} for L in self.layers])
 
     def mark_saved(self):
@@ -1233,15 +1460,15 @@ class App(W.QMainWindow):
         if "bodies" not in d:
             W.QMessageBox.warning(self, "Old project", "This file is from an earlier version.")
             return
-        self.path.pts[:] = d["path"]
-        self.path.history.clear()
-        self.diam.setValue(d["diam"]); self.twall.setValue(d["twall"])
         self.layers.clear(); self.list.clear()
         self.bodies.clear(); self.blist.clear()
-        while self.target.count() > 1:
-            self.target.removeItem(1)
+        self.target.clear()
+        self.tubes.clear(); self.tlist.clear()
         for B in d["bodies"]:
             self.add_body(B)
+        for T in d.get("tubes") or [dict(id="T1", name="Tube 1", pts=d["path"],
+                                         diam=d["diam"], wall=d["twall"])]:
+            self.add_tube(T)
         for L in d["layers"]:
             self.add_layer(L)
         Editor.bp.clear()

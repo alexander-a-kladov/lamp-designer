@@ -1,6 +1,6 @@
 # Lamp Designer
 
-An interactive desktop app for designing decorated lamps: revolved bodies, grayscale-image relief and a bent tube, with STL and OBJ export. All dimensions are in millimetres.
+An interactive desktop app for designing decorated lamps: revolved bodies, grayscale-image relief and bent tubes, with STL and OBJ export. All dimensions are in millimetres.
 
 ## Install and run
 
@@ -17,7 +17,7 @@ The app opens your last saved project, if it still exists.
 
 1. On the **Bodies** tab, draw a closed cross-section. It is revolved around the red axis.
 2. On the **Decoration** tab, add a layer, load a grayscale image and choose what to apply it to.
-3. On the **Tube** tab, draw the tube path and set diameter and wall thickness.
+3. On the **Tubes** tab, draw each tube path and set its shape, diameter and wall thickness.
 4. **Save** the project, then **Export**.
 
 ## Editor controls
@@ -26,7 +26,9 @@ The app opens your last saved project, if it still exists.
 |---|---|
 | Add or move a point | Left click or drag |
 | Delete a point or line | Right click, or hover and press Delete / Backspace |
-| Toggle straight / curved edge | Shift+click the edge (bodies) |
+| Make lines horizontal / vertical | Hold Shift while dragging a point; it slides along the nearest line |
+| Rotate the axis in 15° steps | Hold Shift while dragging the diamond |
+| Toggle straight / curved edge | Shift+click the edge or tube segment |
 | Undo | Ctrl+Z (points and axis) |
 | Zoom | Mouse wheel |
 | Pan | Middle drag or Alt+drag |
@@ -37,11 +39,23 @@ On macOS, use Cmd in place of Ctrl.
 
 Keep each polygon on one side of its axis and do not let its edges cross.
 
+## Sizes
+
+**Show sizes** (under "Blueprint and view") draws, in mm: the whole lamp's width and height in front view (green), the selected body's diameter and height or the selected tube's span and path length (red), and the straight-line length of edges at the point under the cursor (white). Decoration relief is not included.
+
 ## Bodies
 
 - **Add, Duplicate, Remove** manage the list. The checkbox beside a name shows or hides that body. Hidden bodies are not exported.
 - Each body has its own color or texture, texture repeat count and axis (X, Z, rotation).
-- **Hole for tube** subtracts the tube from the body. **Clearance** is the gap on each side. The hole only goes as far as the tube path does.
+- **Holes for tubes** subtracts every tube from the body, including hidden ones. **Clearance** is the gap on each side. A hole only goes as far as the tube path does.
+
+## Tubes
+
+- **Add, Duplicate, Remove** manage the list. The checkbox beside a name shows or hides that tube.
+- Each tube has its own path, size, color or texture, and decoration layers.
+- Path segments can be straight or curved. **Corner bend radius** rounds the corner between two straight segments.
+- Hovering over a body or tube in either editor shows its name.
+- **Round** or **Keyhole** cross-section. A keyhole is a round head plus a straight stem with a rounded end, set by stem width and length. **Section rotation** turns it around the path. The wall is limited to less than half the stem width.
 
 ## Decoration
 

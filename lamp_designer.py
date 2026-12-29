@@ -289,26 +289,59 @@ def rod(T, gap, zone=None, screw=False, n=200, sides=96):
         tri = tri[:, ::-1]
     return v, tri
 
-def drill(mesh, cutters, collar=0, bore=None):
-    """Subtract tubes (tube, clearance). Threaded ends first get a collar, so a thin
-    wall has enough material to hold the screw. 'bore' is kept free of collars."""
-    def solid(v, tri):
-        return manifold3d.Manifold(manifold3d.Mesh(
-            vert_properties=np.asarray(v, np.float32), tri_verts=np.asarray(tri, np.uint32)))
-    result = solid(mesh.points, mesh.faces.reshape(-1, 4)[:, 1:])
-    for T, gap in cutters:
-        total = stations(T, 2)[1]
-        for zone in thread_zones(T, total) if collar > 0 else []:
-            boss = solid(*rod(T, gap + collar, zone))
-            if not (result ^ boss).is_empty():  # only where the tube meets this part
-                if bore:
-                    boss = boss - solid(*rod(*bore))
-                result = result + boss
+def solid(v, tri):
+    return manifold3d.Manifold(manifold3d.Mesh(
+        vert_properties=np.asarray(v, np.float32), tri_verts=np.asarray(tri, np.uint32)))
+
+def solid_of(mesh):
+    return solid(mesh.points, mesh.faces.reshape(-1, 4)[:, 1:])
+
+def drill(mesh, cutters):
+    """Subtract tubes (tube, clearance). A threaded tube leaves a matching thread
+    in the material that is already there; nothing is added."""
+    result = solid_of(mesh)
     for T, gap in cutters:
         result = result - solid(*rod(T, gap, screw=True))
     out = result.to_mesh()
     v, tri = np.array(out.vert_properties[:, :3], float), np.array(out.tri_verts)
     return pv.PolyData(v, np.c_[np.full(len(tri), 3), tri].ravel())
+
+def thread_owners(bodies, tubes):
+    """{(tube id, 'start' or 'end'): id of the one part that gets the thread}.
+    Of the parts a threaded end passes through, it is the one nearest the tip."""
+    screws = [T for T in tubes if T["thread"] != "none" and T["shape"] == "round"]
+    if not screws:
+        return {}
+    spec = lambda T: {k: T[k] for k in TUBE_SHAPE_KEYS}
+    hosts = []
+    for B in bodies:
+        if B["hole"] and B["visible"]:
+            args, pose = body_job(B, [], 96, 100)
+            hosts.append((B["id"], B["gap"], solid_of(closed_mesh(place(revolve(*args), pose)))))
+    for T in tubes:
+        if T["holes"] and T["visible"]:
+            hosts.append((T["id"], T["gap"], solid_of(closed_mesh(tube(spec(T), [], 64, 100)[0]))))
+    owners = {}
+    for T in screws:
+        path = spline(T["pts"], 600, T["bend"])
+        d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
+        L = min(T["tlen"], d[-1])
+        for end, zone in (("start", (0, L)), ("end", (d[-1]-L, d[-1]))):
+            if T["thread"] not in (end, "both"):
+                continue
+            reach = {}
+            for host, gap, body in hosts:
+                if host == T["id"]:
+                    continue
+                hit = body ^ solid(*rod(spec(T), gap, zone))
+                if hit.is_empty():
+                    continue
+                v = np.array(hit.to_mesh().vert_properties[:, [0, 2]], float)
+                near = ((v[:, None, :] - path[None])**2).sum(-1).argmin(1)
+                reach[host] = d[near].max() if end == "end" else d[-1] - d[near].min()
+            if reach:
+                owners[T["id"], end] = max(reach, key=reach.get)
+    return owners
 
 def corner_uv(mesh, pose, repeat):
     """Texture coordinates per triangle corner, wrapped around the body's axis."""
@@ -910,9 +943,10 @@ class PreviewJob(threading.Thread):
 
     # the same geometry code as for export, run on the copies
     def around(self, *a): return App.around(self, *a)
-    def hole_job(self, B): return App.hole_job(self, B)
+    def hole_job(self, *a): return App.hole_job(self, *a)
     def tube_spec(self, T): return App.tube_spec(self, T)
-    def tube_hole_job(self, T): return App.tube_hole_job(self, T)
+    def tube_hole_job(self, *a): return App.tube_hole_job(self, *a)
+    def cutter(self, *a): return App.cutter(self, *a)
 
     def report(self, name):
         if self.cancelled:
@@ -1092,8 +1126,7 @@ class App(W.QMainWindow):
                                    ("repeat", "Texture repeats", 1, 50),
                                    ("pitch", "Thread pitch, mm", 2, 8),
                                    ("tlen", "Thread length, mm", 4, 60),
-                                   ("gap", "Clearance of holes, mm", 0, 5),
-                                   ("collar", "Collar at threaded holes, mm", 0, 10)):
+                                   ("gap", "Clearance of holes, mm", 0, 5)):
             s = self.tube_fields[key] = spin(lo, hi, lo)
             s.valueChanged.connect(lambda x, key=key: self.set_tube(**{key: x}))
             form.addRow(label, s)
@@ -1120,7 +1153,7 @@ class App(W.QMainWindow):
         x = 30*len(self.tubes)
         T = dict(id=f"T{n}", name=f"Tube {n}", color="#b89050", texture="", repeat=1.0,
                  visible=True, shape="round", diam=14.0, wall=2.0, stem_w=7.0, stem_l=8.0, rot=180.0, bend=20.0, thread="none", pitch=3.0, tlen=10.0,
-                 holes=False, gap=0.3, collar=3.0,
+                 holes=False, gap=0.3,
                  pts=[[x, 195], [x, 240], [x+50, 260], [x+110, 235]])
         T.update(data or {})
         T["history"] = []
@@ -1298,10 +1331,6 @@ class App(W.QMainWindow):
             row.addWidget(widget)
         self.hole.toggled.connect(lambda on: self.set_body(hole=on))
         self.gap.valueChanged.connect(lambda x: self.set_body(gap=x))
-        self.collar = spin(0, 10, 3.0, 0.5)
-        self.collar.valueChanged.connect(lambda x: self.set_body(collar=x))
-        row = W.QHBoxLayout(); top.addLayout(row)
-        row.addWidget(W.QLabel("Collar at threaded holes, mm")); row.addWidget(self.collar)
         low = spoiler(v, "Edges, axis and placement")
         buttons((("All straight", lambda: self.all_edges(0)), ("All curved", lambda: self.all_edges(1))), low)
         self.repeat = spin(1, 50, 1)
@@ -1330,7 +1359,7 @@ class App(W.QMainWindow):
         n = self.next_id
         z = 20 + 30*len(self.bodies)
         B = dict(id=n, name=f"Body {n}", color="#e8dcc0", texture="", repeat=1.0, visible=True,
-                 axis=[0.0, 0.0, 0.0], hole=False, gap=0.3, collar=3.0,
+                 axis=[0.0, 0.0, 0.0], hole=False, gap=0.3,
                  pts=[[r, h, 0] for r, h in ((60, z), (80, z+40), (77, z+40), (57, z))])
         B.update(data or {})
         B["history"] = []
@@ -1378,8 +1407,7 @@ class App(W.QMainWindow):
         self.body.pts, self.body.history, self.body.axis = B["pts"], B["history"], B["axis"]
         for widget, setter, key in ((self.repeat, self.repeat.setValue, "repeat"),
                                     (self.hole, self.hole.setChecked, "hole"),
-                                    (self.gap, self.gap.setValue, "gap"),
-                                    (self.collar, self.collar.setValue, "collar")):
+                                    (self.gap, self.gap.setValue, "gap")):
             widget.blockSignals(True); setter(B[key]); widget.blockSignals(False)
         self.timer.start()
 
@@ -1515,10 +1543,11 @@ class App(W.QMainWindow):
             return self.cache[name][1]
 
         out = []
+        owners = thread_owners(self.bodies, self.tubes)
         for B in self.bodies:
             if B["visible"]:
                 cols = self.around(B["id"], nu, per_tile)
-                hole = self.hole_job(B)
+                hole = self.hole_job(B, owners)
                 def make(layers, B=B, cols=cols, hole=hole):
                     args, pose = body_job(B, layers, cols, nv)
                     verts = revolve(*args)
@@ -1534,7 +1563,7 @@ class App(W.QMainWindow):
             if T["visible"]:
                 cols = max(self.around(T["id"], nu//3, per_tile), 96)
                 spec = self.tube_spec(T)
-                hole = self.tube_hole_job(T)
+                hole = self.tube_hole_job(T, owners)
                 def make(layers, spec=spec, cols=cols, hole=hole):
                     verts, along = tube(spec, layers, cols, nv)
                     if not hole:
@@ -1545,16 +1574,22 @@ class App(W.QMainWindow):
                 out.append((T["name"], geo, T["color"], tex, T["repeat"], along))
         return out
 
-    def hole_job(self, B):
+    def cutter(self, T, host, owners):
+        """The tube as seen by one part: threaded only at the ends that part owns."""
+        ends = [e for e in ("start", "end") if owners.get((T["id"], e)) == host]
+        spec = self.tube_spec(T)
+        spec["thread"] = "both" if len(ends) == 2 else ends[0] if ends else "none"
+        return spec
+
+    def hole_job(self, B, owners):
         if not B["hole"]:
             return None
-        return [(self.tube_spec(T), B["gap"]) for T in self.tubes], B["collar"], None
+        return ([(self.cutter(T, B["id"], owners), B["gap"]) for T in self.tubes],)
 
-    def tube_hole_job(self, T):
-        others = [(self.tube_spec(o), T["gap"]) for o in self.tubes if o is not T]
-        if not T["holes"] or not others:
-            return None
-        return others, T["collar"], (self.tube_spec(T), -min(T["wall"], T["diam"]/2 - 0.2))
+    def tube_hole_job(self, host, owners):
+        others = [(self.cutter(T, host["id"], owners), host["gap"])
+                  for T in self.tubes if T is not host]
+        return (others,) if host["holes"] and others else None
 
     def quality(self):
         dragging = any(e.drag is not None or e.move_from is not None or e.axis_drag
@@ -1703,12 +1738,13 @@ class App(W.QMainWindow):
             self, "Simplify mesh", "Remove this % of triangles (0 = full detail)", 80, 0, 98)
         if not ok:
             return
+        owners = thread_owners(self.bodies, self.tubes)
         parts = [(B["name"], "body",
-                  (*body_job(B, self.layers, self.around(B["id"], 900, 128), 600), self.hole_job(B)))
+                  (*body_job(B, self.layers, self.around(B["id"], 900, 128), 600), self.hole_job(B, owners)))
                  for B in self.bodies if B["visible"]]
         parts += [(T["name"], "tube", ((self.tube_spec(T), self.layers,
                                         max(self.around(T["id"], 300, 128), 96), 600),
-                                       self.tube_hole_job(T)))
+                                       self.tube_hole_job(T, owners)))
                   for T in self.tubes if T["visible"]]
         self.run_export(parts, str(Path(f).with_suffix("")), percent)
 

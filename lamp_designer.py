@@ -181,7 +181,7 @@ def revolve(pts, layers, target, nu, nv):
     return np.stack([r*np.cos(th), r*np.sin(th), z], -1)
 
 
-TUBE_SHAPE_KEYS = ("id", "pts", "bend", "shape", "diam", "wall", "stem_w", "stem_l", "rot")
+TUBE_SHAPE_KEYS = ("id", "pts", "bend", "thread", "pitch", "tlen", "shape", "diam", "wall", "stem_w", "stem_l", "rot")
 
 def ring2d(T, offset, k):
     """Tube cross-section, counter-clockwise, grown by offset (negative: shrunk).
@@ -207,13 +207,48 @@ def ring2d(T, offset, k):
     r = np.radians(T["rot"])
     return p @ np.array([[np.cos(r), np.sin(r)], [-np.sin(r), np.cos(r)]])
 
-def sweep(pts, ring, n, bend=0.0):
-    """Carry 2D points (k, 2), or one set per station (n, k, 2), along the path."""
-    c = spline(pts, n, bend)
+def thread_zones(T, total):
+    """Stretches of the path (mm from its start) that carry a screw thread."""
+    if T["thread"] == "none" or T["shape"] != "round":
+        return []
+    L = min(T["tlen"], total)
+    ends = {"start": [(0, L)], "end": [(total-L, total)], "both": [(0, L), (total-L, total)]}
+    return ends[T["thread"]]
+
+def stations(T, n, zone=None):
+    """Points along the path, much denser where there is a thread."""
+    fine = spline(T["pts"], 4000, T["bend"])
+    d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(fine, axis=0), axis=1))]
+    step = T["pitch"]/16
+    if zone:
+        D = np.linspace(*zone, max(8, int((zone[1]-zone[0])/step)))
+    else:
+        D = np.linspace(0, d[-1], n)
+        for a, b in thread_zones(T, d[-1]):
+            D = np.r_[D, np.arange(a, b, step), a, b, max(a-0.01, 0), min(b+0.01, d[-1])]
+        D = np.unique(D)
+    return D, d[-1], np.c_[np.interp(D, d, fine[:, 0]), np.interp(D, d, fine[:, 1])]
+
+def threaded(T, ring, D, total):
+    """Cross-sections (stations, k, 2) with the screw groove cut into them."""
+    rings = np.repeat(ring[None], len(D), axis=0)
+    inside = np.zeros(len(D), bool)
+    for a, b in thread_zones(T, total):
+        inside |= (D >= a) & (D <= b)
+    depth = max(0.0, min(1.0, T["wall"] - 0.6, 0.35*T["pitch"]))
+    if not inside.any() or depth == 0:
+        return rings, inside
+    phase = (D[:, None]/T["pitch"] - np.arctan2(ring[:, 1], ring[:, 0])/(2*np.pi)) % 1
+    crest = np.clip(1.6*(1 - 2*np.abs(phase - 0.5)) - 0.3, 0, 1)
+    dr = depth*(1 - crest)*inside[:, None]
+    return rings - ring/np.linalg.norm(ring, axis=1)[:, None]*dr[:, :, None], inside
+
+def sweep(c, ring):
+    """Carry 2D points (k, 2), or one set per station (n, k, 2), along the points c."""
     nm = normals(c)
     P = np.c_[c[:, 0], 0*c[:, 0], c[:, 1]]
     N = np.c_[nm[:, 0], 0*nm[:, 0], nm[:, 1]]
-    ring = np.broadcast_to(ring, (n,) + ring.shape[-2:])
+    ring = np.broadcast_to(ring, (len(c),) + ring.shape[-2:])
     return P[:, None, :] + N[:, None, :]*ring[..., :1] + np.array([0, 1, 0])*ring[..., 1:]
 
 def tube(T, layers, nu, nv):
@@ -226,17 +261,21 @@ def tube(T, layers, nu, nv):
     out = np.c_[edge[:, 1], -edge[:, 0]] / (np.linalg.norm(edge, axis=1)[:, None] + 1e-12)
     step = np.linalg.norm(np.roll(outer, -1, 0) - outer, axis=1)
     theta = 2*np.pi*np.r_[0, np.cumsum(step)[:-1]]/step.sum()
-    s = np.linspace(0, 1, nv)
+    D, total, c = stations(T, nv)
+    s = D/total
+    rings, thread = threaded(T, outer, D, total)
     h = np.maximum(heights(layers, T["id"], s, theta), -0.7*wall)
-    verts = np.vstack([sweep(T["pts"], outer + out*h[:, :, None], nv, T["bend"]),
-                       sweep(T["pts"], inner, nv, T["bend"])[::-1]])
+    h[thread] = 0  # no decoration on the screw
+    verts = np.vstack([sweep(c, rings + out*h[:, :, None]), sweep(c, inner)[::-1]])
     return verts, np.tile(np.r_[s, s[::-1]][:, None], (1, nu))
 
 
-def rod(T, gap, n=200, sides=96):
-    """Solid bar with closed ends, same section as the tube: the cutting tool."""
-    rings = sweep(T["pts"], ring2d(T, gap, sides), n, T["bend"])
-    c = spline(T["pts"], n, T["bend"])
+def rod(T, gap, zone=None, screw=False, n=200, sides=96):
+    """Solid bar with closed ends along a tube: cutting tool, or collar."""
+    D, total, c = stations(T, n, zone)
+    ring = ring2d(T, gap, sides)
+    rings = sweep(c, threaded(T, ring, D, total)[0] if screw else ring)
+    n = len(D)
     v = np.vstack([rings.reshape(-1, 3), rings[0].mean(0), rings[-1].mean(0)])
     idx = np.arange(n*sides).reshape(n, sides)
     a, b = idx[:-1], np.roll(idx[:-1], -1, 1)
@@ -250,14 +289,23 @@ def rod(T, gap, n=200, sides=96):
         tri = tri[:, ::-1]
     return v, tri
 
-def drill(mesh, cutters):
-    """Body minus one rod per (tube, clearance)."""
+def drill(mesh, cutters, collar=0, bore=None):
+    """Subtract tubes (tube, clearance). Threaded ends first get a collar, so a thin
+    wall has enough material to hold the screw. 'bore' is kept free of collars."""
     def solid(v, tri):
         return manifold3d.Manifold(manifold3d.Mesh(
             vert_properties=np.asarray(v, np.float32), tri_verts=np.asarray(tri, np.uint32)))
     result = solid(mesh.points, mesh.faces.reshape(-1, 4)[:, 1:])
     for T, gap in cutters:
-        result = result - solid(*rod(T, gap))
+        total = stations(T, 2)[1]
+        for zone in thread_zones(T, total) if collar > 0 else []:
+            boss = solid(*rod(T, gap + collar, zone))
+            if not (result ^ boss).is_empty():  # only where the tube meets this part
+                if bore:
+                    boss = boss - solid(*rod(*bore))
+                result = result + boss
+    for T, gap in cutters:
+        result = result - solid(*rod(T, gap, screw=True))
     out = result.to_mesh()
     v, tri = np.array(out.vert_properties[:, :3], float), np.array(out.tri_verts)
     return pv.PolyData(v, np.c_[np.full(len(tri), 3), tri].ravel())
@@ -304,9 +352,12 @@ def export_worker(parts, base, percent, queue):
                 mesh = closed_mesh(place(revolve(*args[0]), args[1]))
                 if args[2]:
                     tell(0.1, "cutting the hole")
-                    mesh = drill(mesh, args[2])
+                    mesh = drill(mesh, *args[2])
             else:
-                mesh = closed_mesh(tube(*args)[0])
+                mesh = closed_mesh(tube(*args[0])[0])
+                if args[1]:
+                    tell(0.1, "cutting holes")
+                    mesh = drill(mesh, *args[1])
             before = mesh.n_cells
             if percent:
                 tell(0.2, "removing triangles")
@@ -861,6 +912,7 @@ class PreviewJob(threading.Thread):
     def around(self, *a): return App.around(self, *a)
     def hole_job(self, B): return App.hole_job(self, B)
     def tube_spec(self, T): return App.tube_spec(self, T)
+    def tube_hole_job(self, T): return App.tube_hole_job(self, T)
 
     def report(self, name):
         if self.cancelled:
@@ -989,7 +1041,7 @@ class App(W.QMainWindow):
 
         for e in (self.body, self.path):
             e.changed.connect(self.edited)
-        self.worker, self.pending = None, False
+        self.worker, self.pending, self.busy = None, False, False
         self.poll = QtCore.QTimer(self, interval=50)
         self.poll.timeout.connect(self.check_job)
         self.progress = W.QProgressBar()
@@ -1037,10 +1089,24 @@ class App(W.QMainWindow):
                                    ("stem_l", "Keyhole stem length, mm", 1, 100),
                                    ("rot", "Section rotation, °", -180, 180),
                                    ("bend", "Corner bend radius, mm", 0, 200),
-                                   ("repeat", "Texture repeats", 1, 50)):
+                                   ("repeat", "Texture repeats", 1, 50),
+                                   ("pitch", "Thread pitch, mm", 2, 8),
+                                   ("tlen", "Thread length, mm", 4, 60),
+                                   ("gap", "Clearance of holes, mm", 0, 5),
+                                   ("collar", "Collar at threaded holes, mm", 0, 10)):
             s = self.tube_fields[key] = spin(lo, hi, lo)
             s.valueChanged.connect(lambda x, key=key: self.set_tube(**{key: x}))
             form.addRow(label, s)
+        self.thread = W.QComboBox()
+        for text, value in (("No thread", "none"), ("At path start", "start"),
+                            ("At path end", "end"), ("Both ends", "both")):
+            self.thread.addItem(text, value)
+        self.thread.currentIndexChanged.connect(
+            lambda _: self.set_tube(thread=self.thread.currentData()))
+        form.addRow("Screw thread", self.thread)
+        self.holes = W.QCheckBox("Holes for other tubes")
+        self.holes.toggled.connect(lambda on: self.set_tube(holes=on))
+        form.addRow(self.holes)
         self.tlist.currentRowChanged.connect(self.show_tube)
         self.tlist.itemChanged.connect(self.toggle_tube)
         return w
@@ -1053,7 +1119,8 @@ class App(W.QMainWindow):
         n = self.next_tube
         x = 30*len(self.tubes)
         T = dict(id=f"T{n}", name=f"Tube {n}", color="#b89050", texture="", repeat=1.0,
-                 visible=True, shape="round", diam=14.0, wall=2.0, stem_w=7.0, stem_l=8.0, rot=180.0, bend=20.0,
+                 visible=True, shape="round", diam=14.0, wall=2.0, stem_w=7.0, stem_l=8.0, rot=180.0, bend=20.0, thread="none", pitch=3.0, tlen=10.0,
+                 holes=False, gap=0.3, collar=3.0,
                  pts=[[x, 195], [x, 240], [x+50, 260], [x+110, 235]])
         T.update(data or {})
         T["history"] = []
@@ -1102,6 +1169,11 @@ class App(W.QMainWindow):
         self.shape.blockSignals(True)
         self.shape.setCurrentIndex(self.shape.findData(T["shape"]))
         self.shape.blockSignals(False)
+        for widget, setter, value in ((self.thread, self.thread.setCurrentIndex,
+                                       self.thread.findData(T["thread"])),
+                                      (self.holes, self.holes.setChecked, T["holes"])):
+            widget.blockSignals(True); setter(value); widget.blockSignals(False)
+        self.thread.setEnabled(T["shape"] == "round")
         for key, s in self.tube_fields.items():
             s.blockSignals(True); s.setValue(T[key]); s.blockSignals(False)
             if key.startswith("stem"):
@@ -1226,6 +1298,10 @@ class App(W.QMainWindow):
             row.addWidget(widget)
         self.hole.toggled.connect(lambda on: self.set_body(hole=on))
         self.gap.valueChanged.connect(lambda x: self.set_body(gap=x))
+        self.collar = spin(0, 10, 3.0, 0.5)
+        self.collar.valueChanged.connect(lambda x: self.set_body(collar=x))
+        row = W.QHBoxLayout(); top.addLayout(row)
+        row.addWidget(W.QLabel("Collar at threaded holes, mm")); row.addWidget(self.collar)
         low = spoiler(v, "Edges, axis and placement")
         buttons((("All straight", lambda: self.all_edges(0)), ("All curved", lambda: self.all_edges(1))), low)
         self.repeat = spin(1, 50, 1)
@@ -1254,7 +1330,7 @@ class App(W.QMainWindow):
         n = self.next_id
         z = 20 + 30*len(self.bodies)
         B = dict(id=n, name=f"Body {n}", color="#e8dcc0", texture="", repeat=1.0, visible=True,
-                 axis=[0.0, 0.0, 0.0], hole=False, gap=0.3,
+                 axis=[0.0, 0.0, 0.0], hole=False, gap=0.3, collar=3.0,
                  pts=[[r, h, 0] for r, h in ((60, z), (80, z+40), (77, z+40), (57, z))])
         B.update(data or {})
         B["history"] = []
@@ -1302,7 +1378,8 @@ class App(W.QMainWindow):
         self.body.pts, self.body.history, self.body.axis = B["pts"], B["history"], B["axis"]
         for widget, setter, key in ((self.repeat, self.repeat.setValue, "repeat"),
                                     (self.hole, self.hole.setChecked, "hole"),
-                                    (self.gap, self.gap.setValue, "gap")):
+                                    (self.gap, self.gap.setValue, "gap"),
+                                    (self.collar, self.collar.setValue, "collar")):
             widget.blockSignals(True); setter(B[key]); widget.blockSignals(False)
         self.timer.start()
 
@@ -1447,7 +1524,7 @@ class App(W.QMainWindow):
                     verts = revolve(*args)
                     if not hole:
                         return place(verts, pose), verts[..., 2]
-                    mesh = drill(closed_mesh(place(verts, pose)), hole)
+                    mesh = drill(closed_mesh(place(verts, pose)), *hole)
                     mesh.field_data["corner_uv"] = corner_uv(mesh, pose, B["repeat"])
                     return mesh, None
                 geo, height = build(B["name"], B["id"], [B["pts"], B["axis"], cols, nv, hole,
@@ -1457,15 +1534,27 @@ class App(W.QMainWindow):
             if T["visible"]:
                 cols = max(self.around(T["id"], nu//3, per_tile), 96)
                 spec = self.tube_spec(T)
-                verts, along = build(T["name"], T["id"], [spec, cols, nv],
-                                     lambda layers, spec=spec, cols=cols: tube(spec, layers, cols, nv))
-                out.append((T["name"], verts, T["color"], T["texture"], T["repeat"], along))
+                hole = self.tube_hole_job(T)
+                def make(layers, spec=spec, cols=cols, hole=hole):
+                    verts, along = tube(spec, layers, cols, nv)
+                    if not hole:
+                        return verts, along
+                    return drill(closed_mesh(verts), *hole), None
+                geo, along = build(T["name"], T["id"], [spec, cols, nv, hole], make)
+                tex = "" if hole else T["texture"]  # a cut tube shows its color only
+                out.append((T["name"], geo, T["color"], tex, T["repeat"], along))
         return out
 
     def hole_job(self, B):
         if not B["hole"]:
             return None
-        return [(self.tube_spec(T), B["gap"]) for T in self.tubes]
+        return [(self.tube_spec(T), B["gap"]) for T in self.tubes], B["collar"], None
+
+    def tube_hole_job(self, T):
+        others = [(self.tube_spec(o), T["gap"]) for o in self.tubes if o is not T]
+        if not T["holes"] or not others:
+            return None
+        return others, T["collar"], (self.tube_spec(T), -min(T["wall"], T["diam"]/2 - 0.2))
 
     def quality(self):
         dragging = any(e.drag is not None or e.move_from is not None or e.axis_drag
@@ -1553,6 +1642,8 @@ class App(W.QMainWindow):
         self.started = time.monotonic()
         self.worker.start()
         self.poll.start()
+        if self.first:
+            self.busy_message(True)
 
     def check_job(self):
         job = self.worker
@@ -1562,12 +1653,14 @@ class App(W.QMainWindow):
                 self.progress.setValue(job.done)
                 self.progress.setFormat(f"Calculating {job.current}…")
                 self.progress.show()
+                self.busy_message(True)
                 self.statusBar().showMessage(f"Calculating {job.current}…")
             return
         self.poll.stop()
         self.worker = None
         self.progress.hide()
         self.statusBar().clearMessage()
+        self.busy_message(False)
         if job.error:
             self.statusBar().showMessage("Preview failed: " + job.error)
             self.apply.setEnabled(True)
@@ -1576,6 +1669,17 @@ class App(W.QMainWindow):
         if self.pending:
             self.pending = False
             self.rebuild()
+
+    def busy_message(self, on):
+        """Note in the 3D view while the lamp is being calculated."""
+        if on == self.busy:
+            return
+        self.busy = on
+        if on:
+            self.view.add_text("Calculating the lamp, please wait…", name="busy",
+                               position="upper_left", font_size=12, color="firebrick")
+        else:
+            self.view.remove_actor("busy")
 
     def show_result(self, result):
         for name, (sign, mesh, options) in result.items():
@@ -1602,8 +1706,9 @@ class App(W.QMainWindow):
         parts = [(B["name"], "body",
                   (*body_job(B, self.layers, self.around(B["id"], 900, 128), 600), self.hole_job(B)))
                  for B in self.bodies if B["visible"]]
-        parts += [(T["name"], "tube", (self.tube_spec(T), self.layers,
-                                       max(self.around(T["id"], 300, 128), 96), 600))
+        parts += [(T["name"], "tube", ((self.tube_spec(T), self.layers,
+                                        max(self.around(T["id"], 300, 128), 96), 600),
+                                       self.tube_hole_job(T)))
                   for T in self.tubes if T["visible"]]
         self.run_export(parts, str(Path(f).with_suffix("")), percent)
 

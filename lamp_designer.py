@@ -5,7 +5,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 import pyvista as pv
-import vtk
 import manifold3d
 from pyvistaqt import QtInteractor
 from PySide6 import QtCore, QtGui, QtWidgets as W
@@ -64,7 +63,7 @@ def section(pts, n):
     if np.sum(x*np.roll(z, -1) - np.roll(x, -1)*z) < 0:
         xy, curved = np.vstack([xy[:1], xy[:0:-1]]), curved[::-1]
     norm = lambda v: max(np.linalg.norm(v), 1e-6)
-    u = np.linspace(0, 1, 30, endpoint=False)[:, None]
+    u = np.linspace(0, 1, int(np.clip(n//(2*m), 6, 30)), endpoint=False)[:, None]
     dense = []
     for i in range(m):
         a, b, c, d = (xy[(i+j-1) % m] for j in range(4))
@@ -91,7 +90,7 @@ def section(pts, n):
     p = np.vstack(dense)
     d = np.roll(p, -1, 0) - p
     length = np.linalg.norm(d, axis=1)
-    counts = np.maximum(2, np.ceil(n*length/length.sum())).astype(int)
+    counts = np.maximum(1, np.ceil(n*length/length.sum())).astype(int)
     c = np.vstack([a + e*np.linspace(0, 1, k, endpoint=False)[:, None]
                    for a, e, k in zip(p, d, counts)])
     step = np.linalg.norm(np.roll(c, -1, 0) - c, axis=1)
@@ -290,8 +289,11 @@ def rod(T, gap, zone=None, screw=False, n=200, sides=96):
     return v, tri
 
 def solid(v, tri):
+    # a separate face id per triangle stops the library from merging flat areas
+    # into long slivers, which look ragged when shaded
     return manifold3d.Manifold(manifold3d.Mesh(
-        vert_properties=np.asarray(v, np.float32), tri_verts=np.asarray(tri, np.uint32)))
+        vert_properties=np.asarray(v, np.float32), tri_verts=np.asarray(tri, np.uint32),
+        face_id=np.arange(len(tri), dtype=np.uint32)))
 
 def solid_of(mesh):
     return solid(mesh.points, mesh.faces.reshape(-1, 4)[:, 1:])
@@ -299,9 +301,13 @@ def solid_of(mesh):
 def drill(mesh, cutters):
     """Subtract tubes (tube, clearance). A threaded tube leaves a matching thread
     in the material that is already there; nothing is added."""
-    result = solid_of(mesh)
+    result, touched = solid_of(mesh), False
     for T, gap in cutters:
-        result = result - solid(*rod(T, gap, screw=True))
+        tool = solid(*rod(T, gap, screw=True))
+        if not (result ^ tool).is_empty():
+            result, touched = result - tool, True
+    if not touched:
+        return mesh  # unchanged: the same object
     out = result.to_mesh()
     v, tri = np.array(out.vert_properties[:, :3], float), np.array(out.tri_verts)
     return pv.PolyData(v, np.c_[np.full(len(tri), 3), tri].ravel())
@@ -356,24 +362,20 @@ def corner_uv(mesh, pose, repeat):
     v = ((h - h.min()) / (np.ptp(h) + 1e-9))[tri]
     return np.stack([u*repeat, v], -1).reshape(-1, 2)
 
-def simplify(mesh, reduction, tell):
-    """Fewer triangles, mostly in flat areas. Falls back if it would open holes."""
-    def run(filt):
-        filt.SetInputData(mesh)
-        filt.SetTargetReduction(reduction)
-        filt.AddObserver("ProgressEvent", lambda obj, _: tell(obj.GetProgress()))
-        filt.Update()
-        return pv.wrap(filt.GetOutput())
-    quadric = vtk.vtkQuadricDecimation()
-    quadric.SetVolumePreservation(True)
-    small = run(quadric)
-    if small.n_open_edges > mesh.n_open_edges:
-        careful = vtk.vtkDecimatePro()
-        careful.PreserveTopologyOn()
-        small = run(careful)
-    return small
+def simplify(mesh, tolerance):
+    """Merge triangles while the surface moves by no more than about 'tolerance' mm.
+    Fast, keeps the mesh closed, and removes most where the surface is flat."""
+    tri = mesh.faces.reshape(-1, 4)[:, 1:]
+    # no face ids here: unlike in the preview, merging flat areas is what we want
+    out = manifold3d.Manifold(manifold3d.Mesh(
+        vert_properties=np.asarray(mesh.points, np.float32),
+        tri_verts=np.asarray(tri, np.uint32))).simplify(tolerance).to_mesh()
+    v, tri = np.array(out.vert_properties[:, :3], float), np.array(out.tri_verts)
+    if not len(tri):
+        return mesh  # not a clean solid: keep it as it is
+    return pv.PolyData(v, np.c_[np.full(len(tri), 3), tri].ravel())
 
-def export_worker(parts, base, percent, queue):
+def export_worker(parts, base, tolerance, queue):
     """Runs in a separate process, so the window never freezes."""
     try:
         report = []
@@ -392,10 +394,9 @@ def export_worker(parts, base, percent, queue):
                     tell(0.1, "cutting holes")
                     mesh = drill(mesh, *args[1])
             before = mesh.n_cells
-            if percent:
-                tell(0.2, "removing triangles")
-                mesh = simplify(mesh, percent/100,
-                                lambda p: tell(0.2 + 0.65*p, "removing triangles"))
+            if tolerance:
+                tell(0.6, "removing triangles")
+                mesh = simplify(mesh, tolerance)
             tell(0.85, "saving file")
             out = Path(f"{base}_{name.replace(' ', '_')}.stl")
             mesh.save(out)
@@ -526,6 +527,7 @@ class Editor(W.QWidget):
 
     bp = {}  # blueprint shared by both editors: path, pm, s (mm/px), x, z (top left), opacity
 
+    locked = False  # shared by both editors
     show_sizes, lamp = True, None  # lamp: (low, high) corner of everything visible
 
     def snap(self, m):
@@ -724,6 +726,9 @@ class Editor(W.QWidget):
             if names:
                 g.setPen(QtGui.QColor("#ffe9a8"))
                 self.label(g, q + QtCore.QPointF(20, -20), ", ".join(names))
+        if self.locked:
+            g.setPen(QtGui.QColor("#ff9f9f"))
+            g.drawText(6, 32, "LOCKED (Ctrl+L)")
         g.setPen(QtGui.QColor("white"))
         hint = {"cal1": "Click the first end of a known length", "cal2": "Click the second end",
                 "zero": "Click the point that is x=0 (lamp axis), z=0 (base)",
@@ -749,7 +754,7 @@ class Editor(W.QWidget):
         self.update()
 
     def undo(self):
-        if self.drag is None and self.history:
+        if not self.locked and self.drag is None and self.history:
             pts, self.axis[:] = self.history.pop()
             self.pts[:] = pts  # in place: the body shares this list
             self.update(); self.changed.emit()
@@ -772,7 +777,7 @@ class Editor(W.QWidget):
 
     def delete(self, target):
         n = len(self.pts)
-        if target is None or n <= (3 if self.closed else 2):
+        if self.locked or target is None or n <= (3 if self.closed else 2):
             return
         self.history.append(([list(p) for p in self.pts], list(self.axis)))
         kind, i = target
@@ -816,7 +821,7 @@ class Editor(W.QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == QtCore.Qt.RightButton:
-            if not self.tool:
+            if not self.tool and not self.locked:
                 self.context_menu(e.position(), e.globalPosition().toPoint())
             return
         q, left = e.position(), e.button() == QtCore.Qt.LeftButton
@@ -829,12 +834,14 @@ class Editor(W.QWidget):
             elif left:
                 self.blueprint_click(self.raw(q))
             return
+        if self.locked:
+            return  # zoom, pan and blueprint tools still work above
         if self.before is None:
             self.before = ([list(p) for p in self.pts], list(self.axis))
         q = e.position()
         if self.closed and e.button() == QtCore.Qt.LeftButton and (
                 self.move_mode or e.modifiers() & QtCore.Qt.ControlModifier):
-            self.move_from = self.raw(q)
+            self.move_from, self.moved = self.raw(q), [0.0, 0.0]
             return
         dist = [QtCore.QLineF(q, self.to_px(p)).length() for p in self.pts]
         i = int(np.argmin(dist))
@@ -890,13 +897,19 @@ class Editor(W.QWidget):
             self.update(); self.changed.emit()
         elif self.move_from is not None:
             now = self.raw(e.position())
-            dr = now[0]-self.move_from[0]
-            self.axis[0] += dr  # the axis travels with its body
-            self.axis[1] += now[1]-self.move_from[1]
+            total = [now[0]-self.move_from[0], now[1]-self.move_from[1]]  # since the press
+            self.guides = []
+            if e.modifiers() & QtCore.Qt.ShiftModifier:  # only sideways or only up/down
+                k = 0 if abs(total[0]) < abs(total[1]) else 1
+                total[k] = 0.0
+                self.guides = [(k, self.move_from[k])]
+            dx, dz = total[0]-self.moved[0], total[1]-self.moved[1]
+            self.moved = total
             for p in self.pts:
-                p[0] += dr
-                p[1] += now[1]-self.move_from[1]
-            self.move_from = now
+                p[0] += dx
+                p[1] += dz
+            self.axis[0] += dx  # the axis travels with its body
+            self.axis[1] += dz
             self.update(); self.changed.emit()
         elif self.drag is not None:
             m = self.to_mm(e.position())
@@ -990,6 +1003,16 @@ class PreviewJob(threading.Thread):
         return mesh, dict(options, smooth_shading=True)
 
 
+class WheelGuard(QtCore.QObject):
+    """Scrolling over a field that was not clicked scrolls the panel instead."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.Wheel and not obj.hasFocus():
+            event.ignore()
+            return True
+        return False
+
+
 class App(W.QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1015,12 +1038,7 @@ class App(W.QMainWindow):
         side = W.QWidget(); v = W.QVBoxLayout(side); v.addWidget(tabs)
         self.view = QtInteractor(self)
         self.view.enable_anti_aliasing()
-        self.detail = W.QComboBox()
-        self.detail.addItems(["Preview: draft", "Preview: normal", "Preview: fine (slower)"])
-        self.detail.setCurrentIndex(1)
-        self.detail.currentIndexChanged.connect(self.timer.start)
         opts = spoiler(v, "3D preview options", False)
-        opts.addWidget(self.detail)
         self.live = W.QCheckBox("Update 3D while dragging")
         opts.addWidget(self.live)
         self.manual = W.QCheckBox("Redraw polygon edits only on Apply")
@@ -1043,6 +1061,19 @@ class App(W.QMainWindow):
         bar.addWidget(self.apply)
         bar.addSeparator()
         bar.addWidget(self.shape_only)
+        bar.addSeparator()
+        self.lock = W.QCheckBox("Lock drawing")
+        self.lock.setShortcut(QtGui.QKeySequence("Ctrl+L"))
+        self.lock.toggled.connect(self.set_lock)
+        bar.addWidget(self.lock)
+        bar.addSeparator()
+        self.edit_detail, self.export_detail = spin(5, 200, 40, 5), spin(10, 200, 100, 10)
+        for label, field, tip in (
+                (" Edit triangles ", self.edit_detail, "Fewer: faster preview, less memory"),
+                (" Export triangles ", self.export_detail, "Used for STL and OBJ files")):
+            field.setDecimals(0); field.setSuffix(" %"); field.setToolTip(tip)
+            bar.addWidget(W.QLabel(label)); bar.addWidget(field)
+        self.edit_detail.valueChanged.connect(self.timer.start)
         def buttons(items, into=v):
             row = W.QHBoxLayout(); into.addLayout(row)
             for name, fn in items:
@@ -1082,10 +1113,20 @@ class App(W.QMainWindow):
         self.progress.setMaximumWidth(320)
         self.progress.hide()
         self.statusBar().addPermanentWidget(self.progress)
+        self.triangles, self.count = {}, W.QLabel()
+        self.statusBar().addPermanentWidget(self.count)
         self.add_body()
         self.add_tube()
         self.add_layer()
         self.settings = QtCore.QSettings("LampDesigner", "LampDesigner")
+        self.guard = WheelGuard(self)
+        for kind in (W.QAbstractSpinBox, W.QComboBox, W.QSlider):
+            for field in self.findChildren(kind):
+                field.setFocusPolicy(QtCore.Qt.StrongFocus)  # the wheel gives no focus
+                field.installEventFilter(self.guard)
+        for key, field in (("edit", self.edit_detail), ("export", self.export_detail)):
+            field.setValue(float(self.settings.value("detail/" + key, "") or field.value()))
+            field.valueChanged.connect(lambda x, key=key: self.settings.setValue("detail/" + key, x))
         self.mark_saved()
         self.load_last()
         self.watch = QtCore.QTimer(self, interval=500)
@@ -1226,7 +1267,7 @@ class App(W.QMainWindow):
 
     def tube_edges(self, value):
         T = self.current_tube()
-        if T:
+        if T and not Editor.locked:
             T["history"].append(([list(p) for p in T["pts"]], list(self.path.axis)))
             for p in T["pts"]:
                 p[2] = value
@@ -1248,6 +1289,13 @@ class App(W.QMainWindow):
 
     def tube_spec(self, T):
         return {k: T[k] for k in TUBE_SHAPE_KEYS}
+
+    def set_lock(self, on):
+        Editor.locked = on
+        for field in self.axis_fields:
+            field.setEnabled(not on)
+        for e in self.editors():
+            e.update()
 
     def set_sizes(self, on):
         Editor.show_sizes = on
@@ -1440,6 +1488,8 @@ class App(W.QMainWindow):
 
     def all_edges(self, value):
         B = self.current()
+        if Editor.locked:
+            return
         B["history"].append(([list(p) for p in B["pts"]], list(B["axis"])))
         for p in B["pts"]:
             p[2] = value
@@ -1553,7 +1603,10 @@ class App(W.QMainWindow):
                     verts = revolve(*args)
                     if not hole:
                         return place(verts, pose), verts[..., 2]
-                    mesh = drill(closed_mesh(place(verts, pose)), *hole)
+                    whole = closed_mesh(place(verts, pose))
+                    mesh = drill(whole, *hole)
+                    if mesh is whole:  # no tube passes through this body
+                        return place(verts, pose), verts[..., 2]
                     mesh.field_data["corner_uv"] = corner_uv(mesh, pose, B["repeat"])
                     return mesh, None
                 geo, height = build(B["name"], B["id"], [B["pts"], B["axis"], cols, nv, hole,
@@ -1561,7 +1614,7 @@ class App(W.QMainWindow):
                 out.append((B["name"], geo, B["color"], B["texture"], B["repeat"], height))
         for T in self.tubes:
             if T["visible"]:
-                cols = max(self.around(T["id"], nu//3, per_tile), 96)
+                cols = max(self.around(T["id"], nu//3, per_tile), 32)
                 spec = self.tube_spec(T)
                 hole = self.tube_hole_job(T, owners)
                 def make(layers, spec=spec, cols=cols, hole=hole):
@@ -1591,11 +1644,22 @@ class App(W.QMainWindow):
                   for T in self.tubes if T is not host]
         return (others,) if host["holes"] and others else None
 
+    def export_size(self, *full):
+        k = (self.export_detail.value()/100)**0.5
+        return tuple(int(x*k) for x in full)
+
     def quality(self):
+        """(around, along, per decoration tile) for the preview."""
         dragging = any(e.drag is not None or e.move_from is not None or e.axis_drag
                        for e in (self.body, self.path))
-        levels = ((240, 150, 32), (480, 300, 80), (720, 500, 128))  # around, along, per tile
-        return levels[0 if dragging else self.detail.currentIndex()]
+        percent = self.edit_detail.value()
+        if dragging:
+            percent = min(percent, 15)
+        k = (percent/100)**0.5  # triangles grow with the square of the resolution
+        if self.shape_only.isChecked():
+            k = min(k, 1)
+            return int(150*k), int(150*k), 0
+        return int(480*k), int(300*k), int(80*k)
 
     def waiting_for_release(self):
         return not self.live.isChecked() and any(
@@ -1672,7 +1736,7 @@ class App(W.QMainWindow):
             self.pending = self.worker.cancelled = True
             return
         shape = self.shape_only.isChecked()
-        self.worker = PreviewJob(self, (96, 100, 0) if shape else self.quality(), shape)
+        self.worker = PreviewJob(self, self.quality(), shape)
         self.apply.setEnabled(False)
         self.started = time.monotonic()
         self.worker.start()
@@ -1723,6 +1787,11 @@ class App(W.QMainWindow):
         for name in set(self.shown) - set(result):
             self.view.remove_actor(name)
         self.shown = {name: item[0] for name, item in result.items()}
+        for name, (_, mesh, _) in result.items():
+            if mesh is not None:
+                self.triangles[name] = mesh.n_cells
+        total = sum(self.triangles[name] for name in result)
+        self.count.setText(f"Preview: {total:,} triangles")
         if self.first:
             self.view.reset_camera(); self.view.view_isometric(); self.first = False
 
@@ -1732,26 +1801,28 @@ class App(W.QMainWindow):
         if not f:
             return
         if kind.startswith("OBJ"):
-            write_obj(Path(f).with_suffix(".obj"), self.parts(480, 350, 96))
+            write_obj(Path(f).with_suffix(".obj"), self.parts(*self.export_size(480, 350, 96)))
             return
-        percent, ok = W.QInputDialog.getInt(
-            self, "Simplify mesh", "Remove this % of triangles (0 = full detail)", 80, 0, 98)
+        tolerance, ok = W.QInputDialog.getDouble(
+            self, "Simplify mesh", "Allowed surface deviation, mm (0 = full detail)",
+            0.02, 0, 1, 3)
         if not ok:
             return
         owners = thread_owners(self.bodies, self.tubes)
+        wide, long, tile = self.export_size(900, 600, 128)
         parts = [(B["name"], "body",
-                  (*body_job(B, self.layers, self.around(B["id"], 900, 128), 600), self.hole_job(B, owners)))
+                  (*body_job(B, self.layers, self.around(B["id"], wide, tile), long), self.hole_job(B, owners)))
                  for B in self.bodies if B["visible"]]
         parts += [(T["name"], "tube", ((self.tube_spec(T), self.layers,
-                                        max(self.around(T["id"], 300, 128), 96), 600),
+                                        max(self.around(T["id"], wide//3, tile), 32), long),
                                        self.tube_hole_job(T, owners)))
                   for T in self.tubes if T["visible"]]
-        self.run_export(parts, str(Path(f).with_suffix("")), percent)
+        self.run_export(parts, str(Path(f).with_suffix("")), tolerance)
 
-    def run_export(self, parts, base, percent):
+    def run_export(self, parts, base, tolerance):
         context = multiprocessing.get_context("spawn")
         messages = context.Queue()
-        worker = context.Process(target=export_worker, args=(parts, base, percent, messages),
+        worker = context.Process(target=export_worker, args=(parts, base, tolerance, messages),
                                  daemon=True)
         bar = W.QProgressDialog("Starting…", "Cancel", 0, 100, self)
         bar.setWindowTitle("Export STL")
@@ -1876,11 +1947,14 @@ class App(W.QMainWindow):
         self.bodies.clear(); self.blist.clear()
         self.target.clear()
         self.tubes.clear(); self.tlist.clear()
+        if any(T.get("holed") for T in d.get("tubes", [])):
+            for B in d["bodies"]:
+                B.setdefault("hole", True)
         for B in d["bodies"]:
             self.add_body(B)
         for T in d.get("tubes") or [dict(id="T1", name="Tube 1", pts=d["path"],
                                          diam=d["diam"], wall=d["twall"])]:
-            self.add_tube(T)
+            self.add_tube({k: v for k, v in T.items() if k != "holed"})
         for L in d["layers"]:
             self.add_layer(L)
         Editor.bp.clear()
